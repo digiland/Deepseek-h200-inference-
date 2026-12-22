@@ -12,8 +12,15 @@ requests, in which case the next rank in its hash order is used.
 Affinity key, first match wins:
   1. header X-Session-ID (vLLM's multi-turn benchmark sends it with --send-conversation-id)
   2. the request's "user" field
-  3. chat: hash of the first two messages (system + first user turn)
-     completions: hash of the first PREFIX_CHARS characters / 512 token ids
+  3. chat: hash of the full JSON of the first two messages (system + first user
+     turn), never truncated, so a long shared system prompt cannot hide the
+     first user turn
+     completions: first PREFIX_CHARS characters of a string prompt / first 512
+     token ids of a token-id prompt
+
+--prefix-chars only applies to string prompts on /v1/completions; chat messages
+are always hashed in full. A body that is not a JSON object is routed without
+an affinity key and forwarded unchanged.
 
     python3 serve/router/affinity_router.py --upstream http://127.0.0.1:8000 --port 8080 --dp 4
 
@@ -35,7 +42,9 @@ GEN_PATHS = {"/v1/completions", "/v1/chat/completions"}
 HOP_HEADERS = {"host", "content-length", "transfer-encoding", "connection", "keep-alive"}
 
 
-def affinity_key(headers, body: dict, prefix_chars: int) -> str | None:
+def affinity_key(headers, body, prefix_chars: int) -> str | None:
+    if not isinstance(body, dict):
+        return None
     sid = headers.get("X-Session-ID")
     if sid:
         return f"s:{sid}"
@@ -43,8 +52,11 @@ def affinity_key(headers, body: dict, prefix_chars: int) -> str | None:
         return f"u:{body['user']}"
     msgs = body.get("messages")
     if isinstance(msgs, list) and msgs:
-        head = json.dumps(msgs[:2], sort_keys=True, ensure_ascii=False)[:prefix_chars]
-        return "m:" + head
+        head = json.dumps(msgs[:2], sort_keys=True, ensure_ascii=False)
+        # surrogatepass: JSON escapes like a lone \ud83d decode to surrogates,
+        # which plain UTF-8 encoding rejects
+        return "m:" + hashlib.blake2b(head.encode("utf-8", "surrogatepass"),
+                                      digest_size=16).hexdigest()
     prompt = body.get("prompt")
     if isinstance(prompt, str):
         return "p:" + prompt[:prefix_chars]
@@ -55,7 +67,8 @@ def affinity_key(headers, body: dict, prefix_chars: int) -> str | None:
 
 def rendezvous_order(key: str, n: int) -> list[int]:
     def score(r):
-        return hashlib.blake2b(f"{key}|{r}".encode(), digest_size=8).digest()
+        return hashlib.blake2b(f"{key}|{r}".encode("utf-8", "surrogatepass"),
+                               digest_size=8).digest()
     return sorted(range(n), key=score, reverse=True)
 
 
@@ -98,7 +111,8 @@ class Router:
                 body = json.loads(raw)
             except ValueError:
                 body = {}
-            rank = self.pick(affinity_key(request.headers, body, self.prefix_chars))
+            key = affinity_key(request.headers, body, self.prefix_chars)
+            rank = self.pick(key)
             headers["X-data-parallel-rank"] = str(rank)
             self.inflight[rank] += 1
             self.routed[rank] += 1
@@ -128,7 +142,9 @@ def main():
     ap.add_argument("--dp", type=int, default=4)
     ap.add_argument("--slack", type=float, default=0.25,
                     help="allowed in-flight excess over the mean before spilling to the next rank")
-    ap.add_argument("--prefix-chars", type=int, default=2048)
+    ap.add_argument("--prefix-chars", type=int, default=2048,
+                    help="characters of a /v1/completions string prompt used for the "
+                         "affinity key (chat messages are hashed in full)")
     args = ap.parse_args()
     r = Router(args.upstream, args.dp, args.slack, args.prefix_chars)
     app = web.Application(client_max_size=256 * 1024 * 1024)
