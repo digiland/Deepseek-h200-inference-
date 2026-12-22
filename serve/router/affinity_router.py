@@ -53,7 +53,10 @@ def affinity_key(headers, body, prefix_chars: int) -> str | None:
     msgs = body.get("messages")
     if isinstance(msgs, list) and msgs:
         head = json.dumps(msgs[:2], sort_keys=True, ensure_ascii=False)
-        return "m:" + hashlib.blake2b(head.encode(), digest_size=16).hexdigest()
+        # surrogatepass: JSON escapes like a lone \ud83d decode to surrogates,
+        # which plain UTF-8 encoding rejects
+        return "m:" + hashlib.blake2b(head.encode("utf-8", "surrogatepass"),
+                                      digest_size=16).hexdigest()
     prompt = body.get("prompt")
     if isinstance(prompt, str):
         return "p:" + prompt[:prefix_chars]
@@ -64,7 +67,8 @@ def affinity_key(headers, body, prefix_chars: int) -> str | None:
 
 def rendezvous_order(key: str, n: int) -> list[int]:
     def score(r):
-        return hashlib.blake2b(f"{key}|{r}".encode(), digest_size=8).digest()
+        return hashlib.blake2b(f"{key}|{r}".encode("utf-8", "surrogatepass"),
+                               digest_size=8).digest()
     return sorted(range(n), key=score, reverse=True)
 
 

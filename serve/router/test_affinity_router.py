@@ -101,6 +101,36 @@ def test_chat_key_same_for_later_turn_of_same_conversation():
     assert router.affinity_key({}, two_turns, 2048) == router.affinity_key({}, three_turns, 2048)
 
 
+def test_chat_key_with_lone_surrogate_is_routable():
+    # \ud83d in JSON decodes to a lone surrogate, which plain UTF-8 rejects.
+    body = json.loads('{"messages": [{"role": "system", "content": "be nice"},'
+                      ' {"role": "user", "content": "hi \\ud83d"}]}')
+    key = router.affinity_key({}, body, 2048)
+    assert isinstance(key, str) and key.startswith("m:")
+    order = router.rendezvous_order(key, 4)
+    assert sorted(order) == [0, 1, 2, 3]
+    # the same conversation with a later turn still pins to the same key
+    later = {"messages": body["messages"] + [{"role": "assistant", "content": "ok"},
+                                             {"role": "user", "content": "more"}]}
+    assert router.affinity_key({}, later, 2048) == key
+
+
+def test_http_chat_body_with_lone_surrogate_is_routed_not_500():
+    raw = b'{"messages": [{"role": "user", "content": "hi \\ud83d"}]}'
+
+    async def scenario(client, r, upstream, base):
+        async with client.post(base + "/v1/chat/completions", data=raw,
+                               headers={"Content-Type": "application/json"}) as resp:
+            assert resp.status == 200
+            assert await resp.json() == {"ok": True, "status": 200}
+        got = upstream.requests[0]
+        assert got["raw"] == raw
+        assert got["headers"]["X-data-parallel-rank"] in {str(i) for i in range(r.dp)}
+        assert r.inflight == [0] * r.dp
+
+    run(scenario)
+
+
 def test_session_header_takes_precedence():
     body = {"user": "u1", "messages": [{"role": "user", "content": "x"}]}
     assert router.affinity_key({"X-Session-ID": "abc"}, body, 2048) == "s:abc"
