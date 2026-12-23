@@ -49,11 +49,13 @@ Environment, both engines:
   EXTRA_ARGS       appended, e.g. --attention-config '{"backend":"FLASHMLA_SPARSE_DSV41"}'
                    Quotes work as in a shell. $variables and $(commands) are not expanded.
   REQUEST_DETAILS  1 (default) -> each response's usage says how many prompt tokens came from
-                   the prefix cache; vLLM adds the request's own timings. 0 turns it off.
+                   the prefix cache. 0 turns it off.
   DRY_RUN          1 -> print the command, start nothing (same as --dry-run)
 Environment, vLLM:
+  REQUEST_METRICS  1 -> each response also carries its own timings (first token, queue, tokens/s)
   FORCE_USAGE      1 -> streams carry usage even when the client did not ask for it with
                    stream_options.include_usage (adds usage to every chunk)
+                   vLLM 0.32.0 starts with these two only when VLLM_USE_RUST_FRONTEND=0
   NODE_SEQS        max concurrent sequences for the whole node (default 1024). DP profiles
                    give each of the 4 ranks NODE_SEQS/4, TP4 profiles get all of it.
   MAX_MODEL_LEN    131072 for tuned profiles (baselines keep the model default unless set)
@@ -161,8 +163,10 @@ pub fn vllm_command(profile: str, env: std.sys.EnvMap) -> Vec<str> fails { Stop 
         "--disable-uvicorn-access-log",
     ]
     if setting_or(env, "REQUEST_DETAILS", "1") != "0" {
-        push_all(mut argv, ["--enable-prompt-tokens-details", "--enable-per-request-metrics"])
+        argv.push("--enable-prompt-tokens-details")
     }
+    // Off by default: the Rust frontend in vLLM 0.32.0 will not start with either of these.
+    if setting_or(env, "REQUEST_METRICS", "0") == "1" { argv.push("--enable-per-request-metrics") }
     if setting_or(env, "FORCE_USAGE", "0") == "1" { argv.push("--enable-force-include-usage") }
     if setting_or(env, "TEXT_ONLY", "0") == "1" {
         argv.push("--language-model-only")

@@ -78,22 +78,22 @@ Useful knobs (env vars, passed through by `h200 docker up`; `h200 profiles` list
 - `ADAPTIVE=0`: disable adaptive verification
 - `INDEXER_BF16=1`, `EPLB=1`, `TEXT_ONLY=1`
 - `H200OPT_MXFP8_EXCLUDE`: regex of dense layers kept BF16 under `max` (default `indexer|compressor`)
-- `REQUEST_DETAILS=0`: stop reporting per-request details (below)
+- `REQUEST_DETAILS=0`: stop reporting prefix-cache hits per request (below)
 - `EXTRA_ARGS`: appended to the server command. Quotes work as in a shell; `$variables` are not expanded
 - `PASS_ENV="H200OPT_SM90_MHC_MAX_TOKENS ..."`: forward plugin env vars
 
 ### What each response reports
 
-Every profile turns on per-request details, so `usage` in a response has:
+Every profile reports prefix-cache hits per request. A response has:
 
 | Field | vLLM | SGLang |
 |---|---|---|
 | `prompt_tokens`, `completion_tokens`, `total_tokens` | yes | yes |
 | `prompt_tokens_details.cached_tokens`: prompt tokens served from the prefix cache | yes | yes |
-| `prompt_tokens_details.created_cache_tokens`: prompt tokens added to it | Rust frontend | no |
-| `metrics`, beside `usage`: TTFT, queue and generation time, tokens per second | yes | no |
+| `prompt_tokens_details.created_cache_tokens`: prompt tokens added to it | Rust frontend, newer than 0.32.0 | no |
+| `metrics`, beside `usage`: TTFT, queue and generation time, tokens per second | with `REQUEST_METRICS=1` | no |
 
-A **streamed** response has them in its last chunk, and only when the request sets `"stream_options": {"include_usage": true}`. `FORCE_USAGE=1` makes vLLM send usage without it, on every chunk. `h200 check-usage` tests all of this against a running server.
+A **streamed** response has them in its last chunk, and only when the request sets `"stream_options": {"include_usage": true}`. `FORCE_USAGE=1` makes vLLM send usage without it, on every chunk. vLLM 0.32.0 starts with `REQUEST_METRICS=1` or `FORCE_USAGE=1` only when `VLLM_USE_RUST_FRONTEND=0`; the pinned commit and 0.35.0 have no such limit. `h200 check-usage` checks the token and cache counts of a running server.
 
 ## What to send back
 

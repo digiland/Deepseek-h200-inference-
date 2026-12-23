@@ -8,12 +8,13 @@ priv fn env_of(entries: Vec<(str, str)>) -> std.sys.EnvMap fails { Stop } {
 
 priv fn check_launch_flags() fails { Stop } {
     let on = env_of([])?
-    let off = env_of([("REQUEST_DETAILS", "0"), ("FORCE_USAGE", "1")])?
+    let off = env_of([("REQUEST_DETAILS", "0"), ("REQUEST_METRICS", "1"), ("FORCE_USAGE", "1")])?
     let v = vllm_command("max", on)?
-    assert(v.contains("--enable-prompt-tokens-details") && v.contains("--enable-per-request-metrics"))
-    assert(!v.contains("--enable-force-include-usage"))
+    assert(v.contains("--enable-prompt-tokens-details"))
+    // The Rust frontend in vLLM 0.32.0 refuses to start with either of these.
+    assert(!v.contains("--enable-per-request-metrics") && !v.contains("--enable-force-include-usage"))
     let w = vllm_command("max", off)?
-    assert(!w.contains("--enable-prompt-tokens-details") && w.contains("--enable-force-include-usage"))
+    assert(!w.contains("--enable-prompt-tokens-details") && w.contains("--enable-force-include-usage") && w.contains("--enable-per-request-metrics"))
     assert(sglang_command("dpa4", on)?.contains("--enable-cache-report"))
     assert(!sglang_command("dpa4", off)?.contains("--enable-cache-report"))
 }
@@ -21,9 +22,9 @@ priv fn check_launch_flags() fails { Stop } {
 test "launchers ask for cache counts unless told not to" { assert((try check_launch_flags()) is .Ok(_)) }
 
 priv fn check_container_settings() fails { Stop } {
-    let env = env_of([("MODEL_DIR", "/data/m"), ("NODE_SEQS", "2048"), ("PASS_ENV", "H200OPT_X"), ("H200OPT_X", "a b")])?
+    let env = env_of([("MODEL_DIR", "/data/m"), ("NODE_SEQS", "2048"), ("VLLM_USE_RUST_FRONTEND", "0"), ("PASS_ENV", "H200OPT_X"), ("H200OPT_X", "a b")])?
     let argv = up_command(.Vllm, "max", "/r", env)?
-    assert(argv.contains("NODE_SEQS=2048") && argv.contains("H200OPT_X=a b") && argv.contains("/data/m:/model:ro"))
+    assert(argv.contains("NODE_SEQS=2048") && argv.contains("VLLM_USE_RUST_FRONTEND=0") && argv.contains("H200OPT_X=a b") && argv.contains("/data/m:/model:ro"))
     assert(argv[argv.len() - 1] == "max")
 }
 
