@@ -1,0 +1,373 @@
+/// `h200 quality-gate`: output-quality checks for a running OpenAI-compatible server.
+///
+/// Two checks, both deterministic (temperature 0):
+///
+/// 1. logprobs: 64 fixed prompts, 64 greedy tokens each with top-5 logprobs, saved to `--save`.
+///    With `--ref` (an earlier `--save` from the reference profile) it reports greedy-token
+///    agreement, first-divergence position and mean |delta logprob| on the reference's chosen
+///    tokens. This catches numeric drift (such as the FP8 dense path) before accuracy moves.
+/// 2. gsm8k: grade-school math questions through the chat endpoint; accuracy from the last number
+///    in the answer. This catches real quality loss.
+///
+/// The exit status is 1 when `--ref` is given and a gate fails: GSM8K drops by more than
+/// `--max-acc-drop` points, or token agreement falls below `--min-agreement`.
+namespace h200
+
+priv const GSM8K_URL: str = "https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/test.jsonl"
+priv const ATTEMPTS: u64 = 3
+priv const CALL_TIMEOUT_NS: u64 = 1_800_000_000_000
+
+pub struct QualityConfig {
+    url: str,
+    model: str,
+    save: str,
+    reference: Option<str>,
+    gsm8k_n: u64,
+    gsm8k_path: Option<str>,
+    gsm8k_max_tokens: u64,
+    concurrency: u64,
+    max_acc_drop: f64,
+    min_agreement: f64,
+}
+
+/// The 64 prompts: 16 diverse ones (code, math, prose, multilingual, structured output), then the
+/// same with short distinct preambles so prefix caching cannot make them identical requests.
+pub fn quality_prompts() -> Vec<str> {
+    let base: Vec<str> = [
+        "def quicksort(arr):\n    \"\"\"Sort a list using quicksort.\"\"\"\n",
+        "The three laws of thermodynamics can be summarized as follows:",
+        "Translate into French: 'The library opens at nine and closes at five on weekdays.'\n",
+        "Q: A train travels 180 km in 2.5 hours. What is its average speed in km/h?\nA:",
+        "Write a JSON object describing a book with fields title, author, year, tags:\n",
+        "SELECT customers.name, COUNT(orders.id) FROM customers",
+        "In 1905, Albert Einstein published four papers that",
+        "Explain the difference between TCP and UDP in two sentences.",
+        "以下是关于长城的简要介绍：",
+        "fn main() {\n    let v: Vec<i32> = (1..=10).collect();\n",
+        "Recipe for a simple tomato soup:\n1.",
+        "The derivative of x^3 * sin(x) with respect to x is",
+        "Dear hiring manager,\n\nI am writing to apply for",
+        "Summarize the plot of Romeo and Juliet in one paragraph:",
+        "import numpy as np\n\ndef softmax(x):\n",
+        "List five prime numbers greater than 100:",
+    ]
+    let out: Vec<str> = []
+    for i in 0..64 {
+        let p = base[i % 16].clone()
+        out.push(if i >= 16 { "[$i] $p" } else { p })
+    }
+    out
+}
+
+/// Makes every call, trying the failed ones again after 2 and then 4 seconds.
+priv fn fetch_retrying(origin: Origin, calls: Vec<Call>, width: u64) -> Vec<Reply>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop }
+{
+    let replies = fetch_all(origin, calls, width, CALL_TIMEOUT_NS)?
+    for attempt in 1..ATTEMPTS {
+        let failed: Vec<u64> = [i for i in 0..replies.len() if replies[i].error is .Some(_)]
+        if failed.len() == 0 { break }
+        std.sys.Clock.sleep(std.time.nanos(2 * attempt * SECOND_NS))
+        let again = fetch_all(origin, [calls[i].clone() for i in failed], width, CALL_TIMEOUT_NS)?
+        for k in 0..failed.len() { replies[failed[k]] = again[k].clone() }
+    }
+    replies
+}
+
+/// One prompt's greedy tokens and their logprobs, or why there are none.
+pub struct Greedy {
+    prompt: str,
+    tokens: Vec<str> = [],
+    token_logprobs: Vec<Option<f64>> = [],
+    /// The server's `top_logprobs`, as JSON.
+    top_logprobs: str = "[]",
+    error: Option<str> = .None,
+}
+
+/// Reads `tokens` and `token_logprobs` out of `node` into `g`.
+priv fn Greedy.read_tokens(mut g: Greedy, node: std.json.DocNode) {
+    if node.get("tokens") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(t) { g.tokens.push(t.as_str() ?? "") }
+    }
+    if node.get("token_logprobs") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(x) { g.token_logprobs.push(x.as_f64()) }
+    }
+}
+
+priv fn Greedy.of(prompt: str, reply: Reply, mut totals: UsageTotals) -> Greedy {
+    let g = Greedy { prompt: prompt.clone() }
+    if reply.error is .Some(why) { g.error = .Some(why.clone()); return g }
+    let doc = std.json.Doc.parse(reply.body) catch { _ => { g.error = .Some("response is not JSON"); return g } }
+    if Usage.of(doc.root()) is .Some(u) { totals.add(u) }
+    let choice: Option<std.json.DocNode> = if doc.root().get("choices") is .Some(list) { list.at(0) } else { .None }
+    if choice is .Some(c) {
+        if c.get("logprobs") is .Some(lp) {
+            g.read_tokens(lp)
+            if lp.get("top_logprobs") is .Some(top) { if top.is_array() { g.top_logprobs = top.encode() } }
+        }
+    } else { g.error = .Some("no choices") }
+    g
+}
+
+priv fn run_logprobs(origin: Origin, model: str, width: u64, mut totals: UsageTotals) -> Vec<Greedy>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop }
+{
+    let prompts = quality_prompts()
+    let calls: Vec<Call> = []
+    for p in prompts {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("model", model)
+        w.field_str("prompt", p)
+        w.field_u64("max_tokens", 64)
+        w.field_u64("temperature", 0)
+        w.field_u64("logprobs", 5)
+        w.field_u64("seed", 0)
+        w.end_object()
+        calls.push(Call { method: "POST", path: "/v1/completions", body: w.finish() })
+    }
+    let replies = fetch_retrying(origin, calls, width)?
+    let out: Vec<Greedy> = []
+    for i in 0..prompts.len() { out.push(Greedy.of(prompts[i], replies[i], mut totals)) }
+    out
+}
+
+/// How far two sets of greedy outputs agree.
+pub struct Agreement {
+    prefix_agreement: f64,
+    median_first_divergence: u64,
+    /// `.None` when no token could be compared.
+    mean_abs_dlogprob: Option<f64>,
+    prompts_compared: u64,
+}
+
+pub fn compare_greedy(now: Vec<Greedy>, reference: Vec<Greedy>) -> Agreement {
+    let agree: u64 = 0
+    let total: u64 = 0
+    let first: Vec<u64> = []
+    let moved: f64 = 0.0
+    let counted: u64 = 0
+    for k in 0..std.num.min(now.len(), reference.len()) {
+        if now[k].error is .Some(_) || reference[k].error is .Some(_) { continue }
+        let n = std.num.min(now[k].tokens.len(), reference[k].tokens.len())
+        let same: u64 = 0
+        while same < n && now[k].tokens[same] == reference[k].tokens[same] { same += 1 }
+        first.push(same)
+        agree += same
+        total += reference[k].tokens.len()
+        for i in 0..std.num.min(same, std.num.min(now[k].token_logprobs.len(), reference[k].token_logprobs.len())) {
+            if now[k].token_logprobs[i] is .Some(a) {
+                if reference[k].token_logprobs[i] is .Some(b) { moved += (a - b).abs(); counted += 1 }
+            }
+        }
+    }
+    first.sort_by { a, b => a.cmp(b) }
+    Agreement {
+        prefix_agreement: if total == 0 { 0.0 } else { agree.to_f64() / total.to_f64() },
+        median_first_divergence: if first.len() == 0 { 0 } else { first[first.len() / 2] },
+        mean_abs_dlogprob: if counted == 0 { .None } else { .Some(moved / counted.to_f64()) },
+        prompts_compared: first.len(),
+    }
+}
+
+/// The last number in `s`, reading `1,234.50` as one number and a trailing `.` as punctuation.
+pub fn last_number(s: str) -> Option<f64> {
+    let last: Option<str> = .None
+    let i: u64 = 0
+    while i < s.len() {
+        let start = i
+        if s.byte(i) == '-' && i + 1 < s.len() { i += 1 }
+        if !std.text.is_ascii_digit(s.byte(i)) { i = start + 1; continue }
+        while i < s.len() && (std.text.is_ascii_digit(s.byte(i)) || s.byte(i) == ',') { i += 1 }
+        if i < s.len() && s.byte(i) == '.' {
+            i += 1
+            while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+        }
+        last = .Some(s[start..i].clone())
+    }
+    let .Some(found) = last else { return .None }
+    let plain = found.replace(",", "")
+    if plain.ends_with(".") { plain = plain[0..plain.len() - 1].clone() }
+    (try std.num.parse_f64(plain)).ok()
+}
+
+/// One GSM8K question and its answer.
+@derive(std.Json)
+pub struct Question { question: str, answer: str }
+
+/// GSM8K's test set, downloaded once into the user's cache unless `path` names a copy.
+priv fn load_gsm8k(path: Option<str>, n: u64, env: std.sys.EnvMap) -> Vec<Question>
+    needs { std.sys.Fs, std.sys.Process } fails { Stop }
+{
+    let file: str = if path is .Some(p) { p.clone() } else {
+        let dir = setting_or(env, "XDG_CACHE_HOME", "${setting_or(env, "HOME", "/root")}/.cache")
+        let cached = "$dir/gsm8k_test.jsonl"
+        if !(std.sys.Fs.exists(cached) ?? false) {
+            make_dir(dir)?
+            // Downloaded beside the final name, so an interrupted download is never used.
+            let part = "$cached.part"
+            let got = output_of(["curl", "-fsSL", "--retry", "3", "-o", part.clone(), GSM8K_URL]) is .Some(_)
+                || output_of(["python3", "-c", "import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])", GSM8K_URL, part.clone()]) is .Some(_)
+            if !got { fail Stop { message: "cannot download GSM8K; pass --gsm8k-path (source: $GSM8K_URL)" } }
+            std.sys.Fs.rename(part, cached) catch { e => fail Stop.io("saving $cached", e) }
+        }
+        cached
+    }
+    let out: Vec<Question> = []
+    for line in read_text(file)?.lines() {
+        if out.len() == n { break }
+        if line.trim().len() == 0 { continue }
+        out.push(std.json.decode<Question>(line) catch { _ => fail Stop { message: "$file has a line that is not a GSM8K question" } })
+    }
+    if out.len() == 0 { fail Stop { message: "$file has no questions" } }
+    out
+}
+
+pub struct Gsm8k { accuracy: f64, n: u64, errors: u64 }
+
+/// The message text in a chat response, empty when it has none, or `.None` without a choice.
+priv fn chat_answer(body: str, mut totals: UsageTotals) -> Option<str> {
+    let doc = std.json.Doc.parse(body) ?? return .None
+    if Usage.of(doc.root()) is .Some(u) { totals.add(u) }
+    let .Some(choices) = doc.root().get("choices") else { return .None }
+    let .Some(choice) = choices.at(0) else { return .None }
+    let .Some(message) = choice.get("message") else { return .Some("") }
+    let .Some(content) = message.get("content") else { return .Some("") }
+    .Some(content.as_str() ?? "")
+}
+
+priv fn run_gsm8k(origin: Origin, config: QualityConfig, questions: Vec<Question>, mut totals: UsageTotals) -> Gsm8k
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop }
+{
+    let calls: Vec<Call> = []
+    for q in questions {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("model", config.model)
+        w.field_u64("temperature", 0)
+        w.field_u64("max_tokens", config.gsm8k_max_tokens)
+        w.field_u64("seed", 0)
+        w.key("messages")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("role", "user")
+        w.field_str("content", "${q.question}\nSolve step by step. End with: The answer is <number>.")
+        w.end_object()
+        w.end_array()
+        w.end_object()
+        calls.push(Call { method: "POST", path: "/v1/chat/completions", body: w.finish() })
+    }
+    let replies = fetch_retrying(origin, calls, config.concurrency)?
+    let correct: u64 = 0
+    let errors: u64 = 0
+    for i in 0..questions.len() {
+        let gold = last_number(questions[i].answer)
+        let answer: Option<str> = if replies[i].error is .None { chat_answer(replies[i].body, mut totals) } else { .None }
+        let .Some(text) = answer else { errors += 1; continue }
+        if last_number(text) is .Some(got) { if gold is .Some(want) && (got - want).abs() <= 0.000001 { correct += 1 } }
+    }
+    Gsm8k { accuracy: correct.to_f64() / questions.len().to_f64(), n: questions.len(), errors }
+}
+
+/// The logprobs and GSM8K accuracy in a saved result. The earlier Python tool could write `NaN`,
+/// which is not JSON, for a missing mean.
+priv fn load_reference(path: str) -> (Vec<Greedy>, Option<f64>) needs { std.sys.Fs } fails { Stop } {
+    let doc = std.json.Doc.parse(read_text(path)?.replace(": NaN", ": null")) catch { _ => fail Stop { message: "$path is not JSON" } }
+    let out: Vec<Greedy> = []
+    if doc.root().get("logprobs") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(item) {
+            let g = Greedy { prompt: "" }
+            if item.get("error") is .Some(e) { g.error = .Some(e.as_str() ?? "error") }
+            g.read_tokens(item)
+            out.push(g)
+        }
+    }
+    let accuracy: Option<f64> = .None
+    if doc.root().get("gsm8k") is .Some(m) { if m.get("accuracy") is .Some(a) { accuracy = a.as_f64() } }
+    (out, accuracy)
+}
+
+priv fn percent(x: f64, decimals: u64) -> str { "${std.text.fmt_f64_fixed_ties_even(100.0 * x, decimals)}%" }
+
+pub fn quality_gate(config: QualityConfig, env: std.sys.EnvMap) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop }
+{
+    let origin = Origin.parse(config.url)?
+    // Read first: a bad path should not cost a whole run.
+    let reference: Option<(Vec<Greedy>, Option<f64>)> = if config.reference is .Some(path) { .Some(load_reference(path)?) } else { .None }
+    let totals = UsageTotals {}
+    let greedy = run_logprobs(origin, config.model, config.concurrency, mut totals)?
+    let broken: u64 = 0
+    for g in greedy { if g.error is .Some(_) { broken += 1 } }
+    if broken > 0 { say_line("note: $broken of ${greedy.len()} logprob prompts failed") }
+    let gsm: Option<Gsm8k> = .None
+    if config.gsm8k_n > 0 {
+        let g = run_gsm8k(origin, config, load_gsm8k(config.gsm8k_path, config.gsm8k_n, env)?, mut totals)?
+        say_line("GSM8K accuracy ${percent(g.accuracy, 1)} (n=${g.n}, errors=${g.errors})")
+        gsm = .Some(g)
+    }
+    say_line("usage: ${totals.line()}")
+
+    let failed = false
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("logprobs")
+    w.begin_array()
+    for g in greedy {
+        w.begin_object()
+        w.field_str("prompt", g.prompt)
+        if g.error is .Some(why) { w.field_str("error", why) } else {
+            w.field("tokens", g.tokens)
+            w.field("token_logprobs", g.token_logprobs)
+            w.field_raw("top_logprobs", g.top_logprobs) catch { _ => w.field_null("top_logprobs") }
+        }
+        w.end_object()
+    }
+    w.end_array()
+    if gsm is .Some(g) {
+        w.key("gsm8k")
+        w.begin_object()
+        w.field_f64("accuracy", g.accuracy)
+        w.field_u64("n", g.n)
+        w.field_u64("errors", g.errors)
+        w.end_object()
+    }
+    w.field("usage", totals)
+    if reference is .Some(r) {
+        let path = config.reference ?? ""
+        let c = compare_greedy(greedy, r.0)
+        let drift = if c.mean_abs_dlogprob is .Some(x) { std.text.fmt_f64_fixed_ties_even(x, 4) } else { "n/a" }
+        say_line("vs $path: greedy prefix agreement ${percent(c.prefix_agreement, 1)}, median first divergence at token ${c.median_first_divergence}, mean |dlogprob| $drift")
+        w.key("vs_ref")
+        w.begin_object()
+        w.field_str("ref", path)
+        w.field_f64("prefix_agreement", c.prefix_agreement)
+        w.field_u64("median_first_divergence", c.median_first_divergence)
+        w.field("mean_abs_dlogprob", c.mean_abs_dlogprob)
+        w.field_u64("prompts_compared", c.prompts_compared)
+        if c.prefix_agreement < config.min_agreement {
+            say_line("FAIL: agreement below ${percent(config.min_agreement, 0)}")
+            failed = true
+        }
+        if gsm is .Some(g) {
+            if r.1 is .Some(before) {
+                let drop = 100.0 * (before - g.accuracy)
+                w.field_f64("gsm8k_drop_points", drop)
+                say_line("GSM8K change vs ref: ${if drop > 0.0 { "-" } else { "+" }}${std.text.fmt_f64_fixed_ties_even(drop.abs(), 1)} points")
+                if drop > config.max_acc_drop {
+                    say_line("FAIL: GSM8K dropped more than ${std.text.fmt_f64_fixed_ties_even(config.max_acc_drop, 1)} points")
+                    failed = true
+                }
+            }
+        }
+        w.field_bool("passed", !failed)
+        w.end_object()
+    }
+    w.end_object()
+    if (try std.path.parent(config.save)).ok() is .Some(dir) { if dir.len() > 0 { make_dir(dir)? } }
+    write_text(config.save, w.finish())?
+    if failed { 1 } else { 0 }
+}

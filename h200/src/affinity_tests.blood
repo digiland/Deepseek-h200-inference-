@@ -1,0 +1,33 @@
+namespace h200
+
+test "affinity keys match the Python router they replaced" {
+    assert(affinity_key(.None, r#"{"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Héllo 日本 \ud83d\ude00"}]}"#, 4) == .Some("m:824f5a37cf1258110becc00cb5264fa5"))
+    assert(affinity_key(.None, r#"{"messages":[{"role":"user","content":"\ud800 lone"}]}"#, 4) is .Some(_))
+    assert(affinity_key(.None, r#"{"prompt":"abcdefghij"}"#, 4) == .Some("p:abcd"))
+    assert(affinity_key(.None, r#"{"prompt":[1,2,3,400]}"#, 4) == .Some("t:1,2,3,400"))
+    assert(affinity_key(.None, r#"{"user":"u-7","prompt":"x"}"#, 4) == .Some("u:u-7"))
+    assert(affinity_key(.None, r#"[1,2]"#, 4) == .None)
+    assert(affinity_key(.None, r#"not json"#, 4) == .None)
+    assert(affinity_key(.None, r#"{"prompt":["a","b"]}"#, 4) == .None)
+    assert(affinity_key(.Some("chat-1"), "{}", 4) == affinity_key(.Some("chat-1"), "not json", 4))
+}
+
+test "rank order matches the Python router it replaced" {
+    assert(rendezvous_order("a", 4) == [0, 2, 3, 1])
+    assert(rendezvous_order("user:u-7", 4) == [3, 2, 1, 0])
+    assert(rendezvous_order("日本", 4) == [1, 0, 2, 3])
+    assert(rendezvous_order("session-42", 4) == [1, 3, 2, 0])
+    assert(rendezvous_order("a", 8) == [6, 5, 0, 2, 7, 4, 3, 1])
+}
+
+test "a busy rank spills to the next one and in-flight counts return to zero" {
+    let b = Balancer.new(4, 0.25)
+    let key: Option<str> = .Some("a")
+    let home = rendezvous_order("a", 4)[0]
+    assert(b.pick(key) == home)
+    for _ in 0..12 { b.begin(home) }
+    assert(b.pick(key) != home)
+    for _ in 0..12 { b.end(home) }
+    assert(b.pick(key) == home)
+    assert(b.stats().contains(r#""inflight":[0,0,0,0]"#))
+}

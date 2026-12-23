@@ -1,0 +1,159 @@
+/// Non-blocking HTTP/1.1 plumbing shared by the router and the benchmark client: an origin's
+/// address, buffered sockets, and where a response body ends.
+namespace h200
+
+/// The most bytes one read asks for.
+pub const READ_BYTES: u64 = 65_536
+/// The largest message head either side may send.
+pub const MAX_HEAD_BYTES: u64 = 65_536
+
+/// An `http://host[:port][/prefix]` server, resolved once.
+pub struct Origin {
+    /// `host:port` as the caller wrote it, for the `Host` header.
+    authority: str,
+    /// Goes in front of every request path. Empty, or starts with `/` and does not end with it.
+    prefix: str,
+    addr: std.sys.SocketAddr,
+}
+
+pub fn Origin.parse(url: str) -> Origin needs { std.sys.Dns } fails { Stop } {
+    if !url.starts_with("http://") {
+        fail Stop { message: "'$url' must start with http:// (TLS is not supported)", code: 2 }
+    }
+    let rest = url[7..].clone()
+    let (authority, path): (str, str) = match (try rest.find("/")).ok() {
+        .Some(at) => (rest[0..at].clone(), rest[at..].clone()),
+        .None => (rest.clone(), ""),
+    }
+    let (host, port): (str, u16) = match (try authority.rfind(":")).ok() {
+        .Some(at) if !authority.ends_with("]") => {
+            let digits = authority[at + 1..].clone()
+            let port = std.text.parse_u64(digits) ?? 0
+            if port == 0 || port > 65_535 { fail Stop { message: "bad port '$digits' in '$url'", code: 2 } }
+            (authority[0..at].clone(), port.to_u16())
+        },
+        _ => (authority.clone(), 80),
+    }
+    if host.len() == 0 { fail Stop { message: "no host in '$url'", code: 2 } }
+    let bare = host.replace("[", "").replace("]", "")
+    let addr = if (try std.sys.SocketAddr.parse_ip(bare, port)).ok() is .Some(a) {
+        a
+    } else {
+        let found = std.sys.Dns.resolve(bare) catch { _ => fail Stop { message: "cannot resolve '$bare'" } }
+        // Servers here listen on IPv4, so prefer it when a name such as localhost has both.
+        let choice: Option<std.sys.SocketAddr> = .None
+        for ip in found {
+            if (try std.sys.SocketAddr.parse_ip(ip, port)).ok() is .Some(a) {
+                if choice is .None || (a is .V4 { .. } && choice is .Some(.V6 { .. })) { choice = .Some(a) }
+            }
+        }
+        let .Some(a) = choice else { fail Stop { message: "cannot resolve '$bare'" } }
+        a
+    }
+    Origin { authority, prefix: without_end_slashes(path), addr }
+}
+
+priv fn without_end_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    path[0..end].clone()
+}
+
+/// How one non-blocking read or write ended.
+pub enum Step {
+    Done,
+    Blocked,
+    Eof,
+    Failed(str),
+}
+
+priv fn Step.of_error(e: std.sys.IoError) -> Step {
+    if e.kind is std.sys.IoKind.WouldBlock || e.is_interrupted() { .Blocked } else { .Failed("$e") }
+}
+
+/// One socket's buffers. `tx[sent..]` still has to go out.
+pub struct Conn {
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    sent: u64 = 0,
+}
+
+/// Reads once onto the end of `rx`.
+pub fn Conn.fill(mut c: Conn, fd: std.os.Fd) -> Step needs { std.sys.Net } {
+    match (try std.sys.Net.recv_upto(fd, mut c.rx, READ_BYTES)) {
+        .Ok(n) => if n == 0 { .Eof } else { .Done },
+        .Err(e) => Step.of_error(e),
+    }
+}
+
+pub fn Conn.pending(c: Conn) -> u64 { c.tx.len() - c.sent }
+
+/// Writes until `tx` is out or the socket is full.
+pub fn Conn.flush(mut c: Conn, fd: std.os.Fd) -> Step needs { std.sys.Net } {
+    while c.sent < c.tx.len() {
+        match (try std.sys.Net.send_from(fd, c.tx, c.sent)) {
+            .Ok(n) => { c.sent += n },
+            .Err(e) => return Step.of_error(e),
+        }
+    }
+    c.tx.clear()
+    c.sent = 0
+    .Done
+}
+
+/// The length of the message head at the start of `rx`, blank line included, once it is all in.
+pub fn head_length(rx: [u8]) -> Option<u64> {
+    let at = std.bytes.find(rx, 0, rx.len(), b"\r\n\r\n")
+    if at < rx.len() { .Some(at + 4) } else { .None }
+}
+
+/// Follows a message body so its end is known without waiting for the connection to close.
+pub enum Body {
+    /// Nothing left: the message is complete.
+    Complete,
+    Sized { left: u64 },
+    Chunked { decoder: http.ChunkedDecoder },
+    /// Ends when the sender closes.
+    UntilClose,
+}
+
+pub fn Body.of(framing: http.BodyFraming) -> Body {
+    match framing {
+        .Empty => .Complete,
+        .Sized { len } => if len == 0 { .Complete } else { .Sized { left: len } },
+        .Chunked => .Chunked { decoder: http.ChunkedDecoder.new() },
+        .UntilClose => .UntilClose,
+    }
+}
+
+/// A body whose framing is broken, or that is over the limit.
+pub struct BadBody { too_large: bool = false }
+
+/// How many bytes at the start of `rx` belong to this body. Appends the content they carry, with
+/// any chunk framing removed, to `content`.
+pub fn Body.take(mut b: Body, rx: [u8], mut content: std.bytes.Bytes, max_content: u64) -> u64
+    fails { BadBody }
+{
+    match b {
+        .Complete => 0,
+        .Sized { left } => {
+            let n = std.num.min(left, rx.len())
+            content.push_bytes(rx[0..n])
+            b = if n == left { .Complete } else { .Sized { left: left - n } }
+            n
+        },
+        .Chunked { decoder } => {
+            let d = decoder
+            let n = d.feed_bounded(rx, mut content, max_content) catch {
+                http.BodyTooLarge { .. } => fail BadBody { too_large: true },
+                http.BadReply { .. } => fail BadBody {},
+            }
+            b = if d.is_done() { .Complete } else { .Chunked { decoder: d } }
+            n
+        },
+        .UntilClose => {
+            content.push_bytes(rx)
+            rx.len()
+        },
+    }
+}

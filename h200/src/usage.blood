@@ -1,0 +1,167 @@
+/// `h200 check-usage`: proves that a running server reports what each request cost, prefix-cache
+/// hits included, and that nothing between client and server drops it.
+///
+/// It sends one long prompt twice, to both generation endpoints, plain and streamed. The second
+/// and later sends must report cached prompt tokens.
+namespace h200
+
+/// One response's token counts and timings. Whatever the server left out is `.None`.
+@derive(std.Json)
+pub struct Usage {
+    prompt_tokens: Option<u64> = .None,
+    completion_tokens: Option<u64> = .None,
+    total_tokens: Option<u64> = .None,
+    /// Prompt tokens served from the prefix cache.
+    cached_tokens: Option<u64> = .None,
+    /// Prompt tokens this request added to the cache (vLLM's Rust frontend).
+    created_cache_tokens: Option<u64> = .None,
+    reasoning_tokens: Option<u64> = .None,
+    /// vLLM's own timings for the request, as it sent them.
+    metrics: Option<std.json.Value> = .None,
+}
+
+priv fn count(node: std.json.DocNode, key: str) -> Option<u64> {
+    if node.get(key) is .Some(v) { v.as_u64() } else { .None }
+}
+
+/// The usage in a response object, or `.None` if it has none.
+pub fn Usage.of(root: std.json.DocNode) -> Option<Usage> {
+    let .Some(u) = root.get("usage") else { return .None }
+    if !u.is_object() { return .None }
+    let out = Usage {
+        prompt_tokens: count(u, "prompt_tokens"),
+        completion_tokens: count(u, "completion_tokens"),
+        total_tokens: count(u, "total_tokens"),
+        reasoning_tokens: count(u, "reasoning_tokens"),
+    }
+    if u.get("prompt_tokens_details") is .Some(d) {
+        out.cached_tokens = count(d, "cached_tokens")
+        out.created_cache_tokens = count(d, "created_cache_tokens")
+    }
+    if u.get("completion_tokens_details") is .Some(d) {
+        if count(d, "reasoning_tokens") is .Some(n) { out.reasoning_tokens = .Some(n) }
+    }
+    if root.get("metrics") is .Some(m) { if m.is_object() { out.metrics = .Some(m.to_value()) } }
+    .Some(out)
+}
+
+/// The usage in `body`, which is one JSON object or, when `streamed`, server-sent events. A stream
+/// reports it in its last chunk that has any.
+pub fn usage_in(body: str, streamed: bool) -> Option<Usage> {
+    if !streamed {
+        let doc = std.json.Doc.parse(body) ?? return .None
+        return Usage.of(doc.root())
+    }
+    let last: Option<Usage> = .None
+    for line in body.lines() {
+        if !line.starts_with("data:") { continue }
+        let doc = std.json.Doc.parse(line[5..].trim()) ?? continue
+        if Usage.of(doc.root()) is .Some(u) { last = .Some(u) }
+    }
+    last
+}
+
+/// Usage added up over many responses.
+@derive(Copy, std.Json)
+pub struct UsageTotals {
+    responses: u64 = 0,
+    prompt_tokens: u64 = 0,
+    completion_tokens: u64 = 0,
+    /// `null` when no response reported it.
+    cached_tokens: Option<u64> = .None,
+}
+
+pub fn UsageTotals.add(mut t: UsageTotals, u: Usage) {
+    t.responses += 1
+    t.prompt_tokens += u.prompt_tokens ?? 0
+    t.completion_tokens += u.completion_tokens ?? 0
+    if u.cached_tokens is .Some(n) { t.cached_tokens = .Some((t.cached_tokens ?? 0) + n) }
+}
+
+/// One line about the totals, for people.
+pub fn UsageTotals.line(t: UsageTotals) -> str {
+    let cached = if t.cached_tokens is .Some(n) {
+        let share = if t.prompt_tokens == 0 { 0.0 } else { 100.0 * n.to_f64() / t.prompt_tokens.to_f64() }
+        "${grouped(n.to_f64(), 0)} cached (${std.text.fmt_f64_fixed_ties_even(share, 1)}%)"
+    } else { "cache use not reported" }
+    "${grouped(t.prompt_tokens.to_f64(), 0)} prompt tokens, $cached, ${grouped(t.completion_tokens.to_f64(), 0)} completion tokens"
+}
+
+priv fn shown(n: Option<u64>) -> str { if n is .Some(v) { "$v" } else { "-" } }
+
+/// A prompt of about `words` words that no earlier run has cached.
+priv fn long_prompt(seed: u64, words: u64) -> str {
+    let out = "Run $seed."
+    for i in 0..words { out.push(" item ${(seed ^ (i * 2_654_435_761)) % 9973}") }
+    out
+}
+
+priv fn usage_call(chat: bool, streamed: bool, model: str, prompt: str) -> Call {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model)
+    if chat {
+        w.key("messages")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("role", "user")
+        w.field_str("content", prompt)
+        w.end_object()
+        w.end_array()
+    } else { w.field_str("prompt", prompt) }
+    w.field_u64("max_tokens", 16)
+    w.field_u64("temperature", 0)
+    w.field_bool("stream", streamed)
+    if streamed { w.key("stream_options"); w.begin_object(); w.field_bool("include_usage", true); w.end_object() }
+    w.end_object()
+    Call { method: "POST", path: if chat { "/v1/chat/completions" } else { "/v1/completions" }, body: w.finish() }
+}
+
+/// Sends the probes and prints a row for each. Returns `0` when every response reported its token
+/// counts and every repeat reported cached tokens, otherwise `1`. Writes the numbers to `save`.
+pub fn check_usage(url: str, model: Option<str>, save: Option<str>) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Stdio } fails { Stop }
+{
+    let origin = Origin.parse(url)?
+    let name = if model is .Some(m) { m.clone() } else { first_model(origin)? }
+    let seed = std.sys.Clock.now()
+    let w = std.json.Writer.new()
+    w.begin_array()
+    let problems: Vec<str> = []
+    say_line("| endpoint | mode | send | prompt | cached | completion | total | TTFT ms | tok/s |")
+    say_line("|---|---|---|---|---|---|---|---|---|")
+    for chat in [false, true] {
+        // Its own prompt, so the first send of each endpoint shows a cold cache.
+        let prompt = long_prompt(seed + (if chat { 1 } else { 0 }), 600)
+        for send in 0..4 {
+            let streamed = send >= 2
+            let call = usage_call(chat, streamed, name, prompt)
+            let what = "${call.path} ${if streamed { "stream" } else { "plain" }} send ${send + 1}"
+            let reply = fetch(origin, call, 600 * SECOND_NS)?
+            if reply.error is .Some(why) { problems.push("$what: $why"); continue }
+            let .Some(u) = usage_in(reply.body, streamed) else { problems.push("$what: no usage in the response"); continue }
+            let ttft: Option<f64> = .None
+            let rate: Option<f64> = .None
+            if u.metrics is .Some(m) { ttft = number(m, "time_to_first_token_ms"); rate = number(m, "tokens_per_second") }
+            say_line("| ${call.path} | ${if streamed { "stream" } else { "plain" }} | ${send + 1} | ${shown(u.prompt_tokens)} | ${shown(u.cached_tokens)} | ${shown(u.completion_tokens)} | ${shown(u.total_tokens)} | ${cell(ttft, 1)} | ${cell(rate, 1)} |")
+            if u.prompt_tokens is .None || u.completion_tokens is .None || u.total_tokens is .None { problems.push("$what: token counts are missing") }
+            if u.cached_tokens is .None && send == 0 { problems.push("$what: cached tokens are not reported (start the server with REQUEST_DETAILS=1)") }
+            if send > 0 && u.cached_tokens is .Some(0) { problems.push("$what: a repeated prompt reported 0 cached tokens") }
+            w.begin_object()
+            w.field_str("endpoint", call.path)
+            w.field_bool("stream", streamed)
+            w.field_u64("send", send + 1)
+            w.field("usage", u)
+            w.end_object()
+        }
+    }
+    w.end_array()
+    if save is .Some(path) {
+        if (try std.path.parent(path)).ok() is .Some(dir) { if dir.len() > 0 { make_dir(dir)? } }
+        write_text(path, w.finish())?
+    }
+    for p in problems { say_line("FAIL: $p") }
+    if problems.len() > 0 { return 1 }
+    say_line("ok: token counts and prefix-cache hits are reported on both endpoints, plain and streamed")
+    0
+}

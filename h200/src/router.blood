@@ -1,0 +1,557 @@
+/// `h200 router`: a prefix-affinity proxy in front of a vLLM data-parallel server.
+///
+/// It pins each conversation to a rank by setting `X-data-parallel-rank`, which both vLLM's Python
+/// and Rust frontends honour (see `affinity.blood` for the choice of rank). Everything except the
+/// two generation endpoints is proxied unchanged, and `GET /router/stats` reports the ranks.
+///
+/// One thread drives every connection from one poller. A `Flow` is one client connection and, while
+/// a request is being answered, one upstream connection. Response bytes go to the client as they
+/// arrive, so tokens stream. When a client goes away its upstream connection closes at once, which
+/// stops the generation instead of finishing it for nobody.
+namespace h200
+
+/// The largest request body accepted.
+priv const MAX_BODY_BYTES: u64 = 268_435_456
+/// Response bytes waiting for a slow client before the router stops reading from upstream.
+priv const HIGH_WATER: u64 = 1_048_576
+/// Bytes a client may send ahead while its previous request is still being answered.
+priv const PIPELINE_BYTES: u64 = 65_536
+/// How long upstream may stay silent, and how long an idle client connection is kept (1 hour).
+priv const SILENCE_NS: u64 = 3_600_000_000_000
+priv const SWEEP_NS: u64 = 1_000_000_000
+priv const STOP_CHECK_NS: u64 = 100_000_000
+priv const LISTENER: u64 = 0xffff_ffff
+priv const BACKLOG: i32 = 4096
+
+priv const HEAD_LIMITS: http.ConnLimits = http.ConnLimits { max_head: 65_536, max_headers: 256, max_body: 268_435_456 }
+
+pub struct RouterConfig {
+    upstream: Origin,
+    ranks: u64,
+    slack: f64,
+    prefix_chars: u64,
+}
+
+@derive(Copy, Eq)
+priv enum Phase {
+    /// Waiting for a whole request.
+    Reading,
+    /// Connecting upstream.
+    Dialing,
+    /// Sending the request upstream and the response back.
+    Relaying,
+    /// Sending the last bytes to the client, then closing.
+    Closing,
+}
+
+priv struct Flow {
+    client: Conn = Conn {},
+    up: Conn = Conn {},
+    phase: Phase = .Reading,
+    /// The request being read, once its head is in, and the head's length.
+    head: Option<http.RequestHead> = .None,
+    head_bytes: u64 = 0,
+    /// The rest of a chunked request body.
+    upload: Body = .Complete,
+    /// A chunked request body so far, without its framing.
+    payload: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The rank counted for this request, until it is given back.
+    rank: Option<u64> = .None,
+    keep_alive: bool = true,
+    head_only: bool = false,
+    /// The client speaks HTTP/1.0, which has no chunked framing.
+    plain: bool = false,
+    /// The response head has gone to the client.
+    answered: bool = false,
+    reply: Body = .Complete,
+    /// The last time either side moved.
+    moved_ns: u64 = 0,
+    client_wants: std.sys.Interest = std.sys.Interest.of(.Readable),
+    up_wants: std.sys.Interest = std.sys.Interest.of(.Writable),
+}
+
+/// Every connection, by slot. `clients[i]`, `ups[i]` and `flows[i]` belong together.
+priv linear struct Table {
+    clients: Vec<Option<std.os.Fd>>,
+    ups: Vec<Option<std.os.Fd>>,
+    flows: Vec<Flow>,
+    free: Vec<u64>,
+    /// Slots closed while handling the current batch of events. They are reused only after it, so
+    /// an event for the old connection never reaches a new one.
+    retired: Vec<u64>,
+    poller: std.sys.Poller,
+    balancer: Balancer,
+}
+
+priv fn client_token(slot: u64) -> std.sys.Token { std.sys.Token { raw: slot * 2 } }
+priv fn up_token(slot: u64) -> std.sys.Token { std.sys.Token { raw: slot * 2 + 1 } }
+
+priv fn close_fd(mut held: Option<std.os.Fd>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let taken = std.mem.replace<Option<std.os.Fd>>(mut held, .None)
+    if move taken is .Some(fd) {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Puts `fd` in an empty slot.
+priv fn store_fd(mut held: Option<std.os.Fd>, move fd: std.os.Fd) needs { std.sys.Net } {
+    let old = std.mem.replace<Option<std.os.Fd>>(mut held, .Some(move fd))
+    if move old is .Some(stale) { std.sys.Net.close_quiet(move stale) }
+}
+
+/// Closes the upstream side of `slot` and gives its rank back.
+priv fn Table.end_upstream(mut t: Table, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    close_fd(mut t.ups[slot], mut t.poller)
+    if t.flows[slot].rank is .Some(rank) { t.balancer.end(rank) }
+    t.flows[slot].rank = .None
+}
+
+priv fn Table.drop_flow(mut t: Table, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    if t.clients[slot] is .None { return }
+    t.end_upstream(slot)
+    close_fd(mut t.clients[slot], mut t.poller)
+    t.flows[slot] = Flow {}
+    t.retired.push(slot)
+}
+
+priv fn reason(status: u16) -> str {
+    match status {
+        400 => "Bad Request",
+        413 => "Content Too Large",
+        431 => "Request Header Fields Too Large",
+        502 => "Bad Gateway",
+        504 => "Gateway Timeout",
+        _ => "Error",
+    }
+}
+
+/// Answers `slot` from the router itself, then closes the connection.
+priv fn Table.refuse(mut t: Table, slot: u64, status: u16, why: str) needs { std.sys.Net, std.sys.Poll } {
+    t.end_upstream(slot)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("error", why)
+    w.end_object()
+    let body = w.finish()
+    t.flows[slot].client.tx.push_str("HTTP/1.1 $status ${reason(status)}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    if !t.flows[slot].head_only { t.flows[slot].client.tx.push_str(body) }
+    t.flows[slot].phase = .Closing
+}
+
+/// Calls `each` with the name and the whole line of every header in `lines`.
+priv fn each_header(lines: [u8], each: ([u8], [u8]) -> ()) {
+    let at: u64 = 0
+    while at < lines.len() {
+        let end = std.bytes.find(lines, at, lines.len(), b"\r\n")
+        let line = lines[at..end]
+        let colon: u64 = 0
+        while colon < line.len() && line[colon] != ':' { colon += 1 }
+        if colon < line.len() { each(line[0..colon], line) }
+        at = end + 2
+    }
+}
+
+priv fn span_of(rx: [u8], s: std.bytes.Span) -> [u8] from { rx } {
+    rx[s.off.to_u64()..s.off.to_u64() + s.len.to_u64()]
+}
+
+priv fn named(name: [u8], want: str) -> bool {
+    if name.len() != want.len() { return false }
+    for i in 0..name.len() {
+        if std.text.ascii_lower(name[i]) != want.byte(i) { return false }
+    }
+    true
+}
+
+/// Headers about one connection, which a proxy must not pass on.
+priv fn is_hop_header(name: [u8]) -> bool {
+    named(name, "connection") || named(name, "keep-alive") || named(name, "proxy-connection")
+}
+
+/// The request for upstream: same method, target, headers and body, with this router's framing and
+/// the rank to use.
+priv fn upstream_request(rx: [u8], head: http.RequestHead, body: [u8], origin: Origin, rank: Option<u64>, mut out: std.bytes.Bytes) {
+    // The method and the space after it, as the client wrote them.
+    out.push_bytes(rx[0..head.target.off.to_u64()])
+    out.push_str(origin.prefix)
+    out.push_bytes(span_of(rx, head.target))
+    out.push_str(" HTTP/1.1\r\nHost: ${origin.authority}\r\nConnection: close\r\n")
+    each_header(span_of(rx, head.headers)) { name, line =>
+        let mine = named(name, "host") || named(name, "content-length") || named(name, "transfer-encoding")
+            || named(name, "expect") || (rank is .Some(_) && named(name, "x-data-parallel-rank"))
+        if !mine && !is_hop_header(name) {
+            out.push_bytes(line)
+            out.push_str("\r\n")
+        }
+    }
+    if rank is .Some(r) { out.push_str("X-data-parallel-rank: $r\r\n") }
+    if body.len() > 0 || head.method is .Post | .Put | .Patch { out.push_str("Content-Length: ${body.len()}\r\n") }
+    out.push_str("\r\n")
+    out.push_bytes(body)
+}
+
+priv fn is_generation(head: http.RequestHead, rx: [u8]) -> bool {
+    let path = span_of(rx, head.target)[0..head.path_len.to_u64()]
+    head.method is .Post && (std.bytes.eq(path, "/v1/completions") || std.bytes.eq(path, "/v1/chat/completions"))
+}
+
+/// Starts connecting to `addr` for `slot`.
+priv fn Table.dial(mut t: Table, slot: u64, addr: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll } {
+    let started = std.sys.Net.connect_start(addr) catch {
+        e => { t.refuse(slot, 502, "cannot reach upstream: $e"); return },
+    }
+    let (fd, phase): (std.os.Fd, Phase) = match move started {
+        .Connected { fd } => (move fd, .Relaying),
+        .InProgress { fd } => (move fd, .Dialing),
+    }
+    let ready = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(mut t.poller, fd.borrow(), up_token(slot), std.sys.Interest.of(.Writable))?
+    }
+    store_fd(mut t.ups[slot], move fd)
+    t.flows[slot].up_wants = std.sys.Interest.of(.Writable)
+    t.flows[slot].phase = phase
+    if ready is .Err(e) { t.refuse(slot, 502, "cannot watch the upstream connection: $e") }
+}
+
+/// Handles the request at the start of `slot`'s buffer if it is all in. Returns whether it was.
+priv fn Table.take_request(mut t: Table, slot: u64, config: RouterConfig) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if t.flows[slot].head is .None {
+        // Blank lines before a request line are allowed.
+        let blank: u64 = 0
+        while std.bytes.starts_with(t.flows[slot].client.rx.view_of()[blank..], b"\r\n") { blank += 2 }
+        if blank > 0 { t.flows[slot].client.rx.consume(blank) }
+        let .Some(end) = head_length(t.flows[slot].client.rx.view_of()) else {
+            if t.flows[slot].client.rx.len() > MAX_HEAD_BYTES { t.refuse(slot, 431, "request head is over $MAX_HEAD_BYTES bytes"); return true }
+            return false
+        }
+        let head = http.parse_head(t.flows[slot].client.rx.view_of(), end, HEAD_LIMITS) catch {
+            http.Rejected { status, .. } => { t.refuse(slot, status, "malformed request"); return true },
+        }
+        t.flows[slot].head = .Some(head)
+        t.flows[slot].head_bytes = end
+        t.flows[slot].keep_alive = head.keep_alive
+        t.flows[slot].head_only = head.method is .Head
+        t.flows[slot].plain = head.minor == 0
+        t.flows[slot].payload.clear()
+        t.flows[slot].upload = if head.chunked { .Chunked { decoder: http.ChunkedDecoder.new() } } else { .Complete }
+        if head.content_length > MAX_BODY_BYTES { t.refuse(slot, 413, "request body is over $MAX_BODY_BYTES bytes"); return true }
+        if head.expect_continue { t.flows[slot].client.tx.push_str("HTTP/1.1 100 Continue\r\n\r\n") }
+    }
+    let .Some(head) = t.flows[slot].head else { return false }
+    let start = t.flows[slot].head_bytes
+    let used: u64 = if head.chunked {
+        // Move what arrived out of `rx` right away, so no byte is decoded twice.
+        let flow = std.mem.replace<Flow>(mut t.flows[slot], Flow {})
+        let took = try flow.upload.take(flow.client.rx.view_of()[start..], mut flow.payload, MAX_BODY_BYTES)
+        t.flows[slot] = move flow
+        match took {
+            .Ok(n) => {
+                if !(t.flows[slot].upload is .Complete) {
+                    let keep = t.flows[slot].client.rx.len() - n
+                    if n > 0 {
+                        t.flows[slot].client.rx.copy_within(start, start + n, keep - start)
+                        t.flows[slot].client.rx.truncate(keep)
+                    }
+                    return false
+                }
+                start + n
+            },
+            .Err(e) => {
+                if e.too_large { t.refuse(slot, 413, "request body is over $MAX_BODY_BYTES bytes") } else { t.refuse(slot, 400, "malformed chunked body") }
+                return true
+            },
+        }
+    } else {
+        let end = start + head.content_length
+        if t.flows[slot].client.rx.len() < end { return false }
+        end
+    }
+
+    let flow = std.mem.replace<Flow>(mut t.flows[slot], Flow {})
+    let rank: Option<u64> = .None
+    let local = false
+    {
+        let rx = flow.client.rx.view_of()
+        let body = if head.chunked { flow.payload.view_of() } else { rx[start..used] }
+        if head.method is .Get && std.bytes.eq(span_of(rx, head.target)[0..head.path_len.to_u64()], "/router/stats") {
+            local = true
+        } else {
+            if is_generation(head, rx) {
+                let session: Option<str> = .None
+                if (try http.header_in(rx, head.headers, "X-Session-ID")).ok() is .Some(at) {
+                    session = .Some(std.text.from_utf8_lossy(span_of(rx, at)))
+                }
+                rank = .Some(t.balancer.pick(affinity_key(session, body, config.prefix_chars)))
+            }
+            upstream_request(rx, head, body, config.upstream, rank, mut flow.up.tx)
+        }
+    }
+    flow.client.rx.consume(used)
+    flow.payload = std.bytes.Bytes.new()
+    flow.head = .None
+    flow.answered = false
+    flow.up.rx.clear()
+    if local {
+        let body = t.balancer.stats()
+        let tail = if flow.keep_alive { "keep-alive" } else { "close" }
+        flow.client.tx.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: $tail\r\n\r\n$body")
+        if !flow.keep_alive { flow.phase = .Closing }
+        t.flows[slot] = move flow
+        return true
+    }
+    if rank is .Some(r) { t.balancer.begin(r) }
+    flow.rank = rank
+    t.flows[slot] = move flow
+    t.dial(slot, config.upstream.addr)
+    true
+}
+
+/// Turns the response head at the start of `up.rx` into the client's, once it is all in.
+/// Returns whether there is more to do with the bytes already here.
+priv fn relay_head(mut flow: Flow) -> bool fails { BadBody } {
+    let .Some(end) = head_length(flow.up.rx.view_of()) else {
+        if flow.up.rx.len() > MAX_HEAD_BYTES { fail BadBody {} }
+        return false
+    }
+    let head = http.parse_reply_head_span(flow.up.rx.view_of(), flow.head_only) catch { _ => fail BadBody {} }
+    // Interim answers such as 100 Continue are between this router and upstream.
+    if head.status < 200 { flow.up.rx.consume(end); return true }
+    flow.reply = Body.of(head.framing)
+    // Without a length or chunks, only closing can end the body.
+    if head.framing is .UntilClose || (flow.plain && head.framing is .Chunked) { flow.keep_alive = false }
+    {
+        let rx = flow.up.rx.view_of()
+        let line_end = std.bytes.find(rx, 0, end, b"\r\n")
+        flow.client.tx.push_str("HTTP/1.1")
+        flow.client.tx.push_bytes(rx[8..line_end + 2])
+        let plain = flow.plain
+        let tx = std.bytes.Bytes.new()
+        each_header(rx[head.head_start..head.head_end]) { name, line =>
+            if !is_hop_header(name) && !(plain && named(name, "transfer-encoding")) {
+                tx.push_bytes(line)
+                tx.push_str("\r\n")
+            }
+        }
+        flow.client.tx.push_bytes(tx.view_of())
+    }
+    flow.client.tx.push_str(if flow.keep_alive { "Connection: keep-alive\r\n\r\n" } else { "Connection: close\r\n\r\n" })
+    flow.up.rx.consume(end)
+    flow.answered = true
+    true
+}
+
+/// Passes on what upstream has sent.
+priv fn relay_reply(mut flow: Flow, mut content: std.bytes.Bytes) fails { BadBody } {
+    while !flow.answered {
+        if !relay_head(mut flow)? { return }
+    }
+    content.clear()
+    let n = flow.reply.take(flow.up.rx.view_of(), mut content, std.u64.MAX)?
+    if flow.plain { flow.client.tx.push_bytes(content.view_of()) } else { flow.client.tx.push_bytes(flow.up.rx.view_of()[0..n]) }
+    flow.up.rx.consume(n)
+}
+
+/// Moves `slot` as far as its sockets allow. `client_ready` and `up_ready` say which side to read.
+priv fn Table.advance(mut t: Table, slot: u64, client_ready: bool, up_ready: bool, config: RouterConfig, now: u64, mut content: std.bytes.Bytes)
+    needs { std.sys.Net, std.sys.Poll }
+{
+    if t.clients[slot] is .None { return }
+    t.flows[slot].moved_ns = now
+
+    if client_ready {
+        let step: Step = if t.clients[slot] is .Some(fd) { t.flows[slot].client.fill(fd) } else { return }
+        if step is .Eof | .Failed(_) { t.drop_flow(slot); return }
+    }
+
+    if t.flows[slot].phase == .Dialing && up_ready {
+        let done: Option<str> = if t.ups[slot] is .Some(fd) {
+            match (try std.sys.Net.connect_finish(fd)) {
+                .Ok(_) => .None,
+                .Err(e) => .Some("cannot reach upstream: $e"),
+            }
+        } else { .None }
+        if done is .Some(why) { t.refuse(slot, 502, why) } else { t.flows[slot].phase = .Relaying }
+    }
+
+    if t.flows[slot].phase == .Relaying {
+        let sent: Step = if t.ups[slot] is .Some(fd) { t.flows[slot].up.flush(fd) } else { .Done }
+        // A failed send is not the end: upstream may have answered early and closed.
+        if sent is .Failed(_) { t.flows[slot].up.tx.clear(); t.flows[slot].up.sent = 0 }
+        if up_ready { t.read_upstream(slot, mut content) }
+    }
+
+    while t.flows[slot].phase == .Reading && t.flows[slot].client.rx.len() > 0 {
+        if !t.take_request(slot, config) { break }
+    }
+    // A connection that opened at once can take the request now.
+    if t.flows[slot].phase == .Relaying && t.flows[slot].up.pending() > 0 {
+        if t.ups[slot] is .Some(fd) { let _ = t.flows[slot].up.flush(fd) }
+    }
+
+    let out: Step = if t.clients[slot] is .Some(fd) { t.flows[slot].client.flush(fd) } else { return }
+    if out is .Failed(_) || (out is .Done && t.flows[slot].phase == .Closing) { t.drop_flow(slot); return }
+    t.watch(slot)
+}
+
+/// Reads one round from upstream and finishes the response if that was its end.
+priv fn Table.read_upstream(mut t: Table, slot: u64, mut content: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll } {
+    let step: Step = if t.ups[slot] is .Some(fd) { t.flows[slot].up.fill(fd) } else { return }
+    if step is .Blocked { return }
+    let passed = try relay_reply(mut t.flows[slot], mut content)
+    let answered = t.flows[slot].answered
+    let complete = answered && t.flows[slot].reply is .Complete
+    if passed is .Err(_) && !answered { t.refuse(slot, 502, "upstream sent a malformed response"); return }
+    if passed is .Ok(_) && !complete && step is .Done { return }
+
+    if !answered { t.refuse(slot, 502, "upstream closed the connection without answering"); return }
+    t.end_upstream(slot)
+    // A body cut short must not look finished, so that connection closes without its ending.
+    let whole = passed is .Ok(_) && (complete || t.flows[slot].reply is .UntilClose)
+    t.flows[slot].phase = if whole && t.flows[slot].keep_alive { .Reading } else { .Closing }
+    t.flows[slot].up.tx.clear()
+    t.flows[slot].up.sent = 0
+}
+
+/// Asks the poller for what `slot` can use next on each socket.
+priv fn Table.watch(mut t: Table, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    let none = std.sys.Interest.empty()
+    let phase = t.flows[slot].phase
+    let wants = if phase == .Reading || t.flows[slot].client.rx.len() < PIPELINE_BYTES { std.sys.Interest.of(.Readable) } else { none }
+    if phase == .Closing { wants = none }
+    if t.flows[slot].client.pending() > 0 { wants = wants.with(.Writable) }
+    let ok = true
+    if wants != t.flows[slot].client_wants {
+        t.flows[slot].client_wants = wants
+        if t.clients[slot] is .Some(fd) {
+            if (try std.sys.Poll.modify_fd(mut t.poller, fd.borrow(), client_token(slot), wants)) is .Err(_) { ok = false }
+        }
+    }
+    let up_wants = if phase == .Dialing {
+        std.sys.Interest.of(.Writable)
+    } else {
+        let r = if t.flows[slot].client.pending() < HIGH_WATER { std.sys.Interest.of(.Readable) } else { none }
+        if t.flows[slot].up.pending() > 0 { r.with(.Writable) } else { r }
+    }
+    if up_wants != t.flows[slot].up_wants {
+        if t.ups[slot] is .Some(fd) {
+            t.flows[slot].up_wants = up_wants
+            if (try std.sys.Poll.modify_fd(mut t.poller, fd.borrow(), up_token(slot), up_wants)) is .Err(_) { ok = false }
+        }
+    }
+    if !ok { t.drop_flow(slot) }
+}
+
+/// Accepts every waiting client. Returns `false` when the process has no descriptors left, so the
+/// caller can stop asking for a while.
+priv fn Table.accept(mut t: Table, listener: std.os.Fd, now: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let fd: std.os.Fd = match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(peer) => move peer,
+            .Err(e) => {
+                if e.is_interrupted() { continue }
+                return e.kind is std.sys.IoKind.WouldBlock
+            },
+        }
+        let slot: u64 = if t.free.len() > 0 { t.free.pop() ?? 0 } else {
+            t.clients.push_linear(.None)
+            t.ups.push_linear(.None)
+            t.flows.push(Flow {})
+            t.flows.len() - 1
+        }
+        let ready = try std.sys.Poll.register_fd(mut t.poller, fd.borrow(), client_token(slot), std.sys.Interest.of(.Readable))
+        t.flows[slot] = Flow { moved_ns: now }
+        store_fd(mut t.clients[slot], move fd)
+        if ready is .Err(_) { t.drop_flow(slot) }
+    }
+}
+
+/// Gives up on connections where nothing has moved for `SILENCE_NS`.
+priv fn Table.sweep(mut t: Table, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    for slot in 0..t.flows.len() {
+        if t.clients[slot] is .None || now < t.flows[slot].moved_ns + SILENCE_NS { continue }
+        let waiting = t.flows[slot].phase == .Dialing || t.flows[slot].phase == .Relaying
+        if waiting && !t.flows[slot].answered {
+            t.refuse(slot, 504, "upstream sent nothing for an hour")
+            if t.clients[slot] is .Some(fd) { let _ = t.flows[slot].client.flush(fd) }
+        }
+        t.drop_flow(slot)
+    }
+}
+
+priv fn Table.close(move t: Table) needs { std.sys.Net, std.sys.Poll } {
+    let Table { clients, ups, poller, .. } = move t
+    Vec.drain_with<Option<std.os.Fd>>(move clients) { move held => if move held is .Some(fd) { std.sys.Net.close_quiet(move fd) } }
+    Vec.drain_with<Option<std.os.Fd>>(move ups) { move held => if move held is .Some(fd) { std.sys.Net.close_quiet(move fd) } }
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+/// Whether another thread has set `flag`.
+pub fn is_set(flag: Shared<Atomic<bool>>) -> bool { Shared.with<Atomic<bool>, bool>(flag, { at => at.load(.Acquire) }) }
+
+/// Serves `listener` until `stop` is set.
+pub fn serve_router(listener: std.os.Fd, config: RouterConfig, stop: Shared<Atomic<bool>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+{
+    std.sys.Net.set_nonblocking(listener, true)?
+    let t = Table {
+        clients: Vec.new_linear<Option<std.os.Fd>>(),
+        ups: Vec.new_linear<Option<std.os.Fd>>(),
+        flows: [], free: [], retired: [],
+        poller: std.sys.Poll.open()?,
+        balancer: Balancer.new(config.ranks, config.slack),
+    }
+    defer t.close()
+    std.sys.Poll.register_fd(mut t.poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let content = std.bytes.Bytes.new()
+    let next_sweep = std.sys.Clock.now() + SWEEP_NS
+    let listening = true
+    while !is_set(stop) {
+        let _ = std.sys.Poll.wait(mut t.poller, mut events, .Some(STOP_CHECK_NS))?
+        let now = std.sys.Clock.now()
+        for i in 0..events.len() {
+            let raw = events[i].token.raw
+            if raw == LISTENER {
+                if !t.accept(listener, now) {
+                    // Out of descriptors: let running requests finish before accepting more.
+                    std.sys.Poll.modify_fd(mut t.poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.empty())?
+                    listening = false
+                }
+                continue
+            }
+            let from_up = raw % 2 == 1
+            let readable = events[i].readable || events[i].hangup || events[i].error
+            t.advance(raw / 2, !from_up && readable, from_up && (readable || events[i].writable), config, now, mut content)
+        }
+        t.free.append_move(std.mem.replace<Vec<u64>>(mut t.retired, []))
+        if now >= next_sweep {
+            next_sweep = now + SWEEP_NS
+            t.sweep(now)
+            if !listening {
+                std.sys.Poll.modify_fd(mut t.poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+                listening = true
+            }
+        }
+    }
+}
+
+/// `h200 router`: listens on every interface at `port` and serves until killed.
+pub fn router(upstream: str, port: u16, ranks: u64, slack: f64, prefix_chars: u64) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio } fails { Stop }
+{
+    if ranks == 0 || ranks > 1024 { fail Stop { message: "--dp must be 1 to 1024, got $ranks", code: 2 } }
+    if !(slack >= 0.0) || slack > 1000.0 { fail Stop { message: "--slack must be 0 to 1000", code: 2 } }
+    let config = RouterConfig { upstream: Origin.parse(upstream)?, ranks, slack, prefix_chars }
+    let options = std.sys.ListenOptions { backlog: BACKLOG }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.unspecified(port), options) catch {
+        e => fail Stop.io("listening on port $port", e),
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.eprintln("h200 router: port $port -> $upstream, $ranks ranks")
+    let stop = Shared.new_atomic<bool>(false)
+    defer Shared.release_atomic(move stop)
+    serve_router(listener, config, stop) catch { e => fail Stop.io("the router stopped", e) }
+    0
+}

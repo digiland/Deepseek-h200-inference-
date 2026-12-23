@@ -1,0 +1,192 @@
+/// Which data-parallel rank a request goes to.
+///
+/// With DP4 every rank has its own prefix cache, and vLLM's built-in balancer picks the
+/// least-loaded rank per request. A multi-turn conversation then lands on a warm rank only about
+/// 1/4 of the time on turn 2. The router pins each conversation to a rank instead. Load stays
+/// bounded: rendezvous hashing picks the conversation's preferred rank unless that rank has more
+/// than (1 + slack) x the mean in-flight requests, and then the next rank in its hash order.
+///
+/// Affinity key, first match wins:
+///   1. header X-Session-ID (vLLM's multi-turn benchmark sends it with --send-conversation-id)
+///   2. the request's "user" field
+///   3. chat: hash of the first two messages (system + first user turn), never truncated, so a
+///      long shared system prompt cannot hide the first user turn
+///      completions: first `prefix_chars` characters of a string prompt, or the first 512 token
+///      ids of a token-id prompt
+namespace h200
+
+/// Token ids of a token-id prompt that go into the key.
+priv const KEY_TOKENS: u64 = 512
+/// Chat messages that go into the key: the system prompt and the first user turn.
+priv const KEY_MESSAGES: u64 = 2
+
+/// Writes `n` as JSON with object keys sorted and a repeated key's last value winning, so two
+/// spellings of one message give the same text.
+priv fn push_canonical(n: std.json.DocNode, mut out: std.bytes.Bytes) {
+    match n.kind() {
+        .Object => {
+            let keys: Vec<str> = []
+            let fields = n.fields()
+            while fields.next(n) is .Some(f) { keys.push(f.key_str()) }
+            keys.sort_by { a, b => a.cmp(b) }
+            out.push_byte('{')
+            let first = true
+            for i in 0..keys.len() {
+                if i > 0 && keys[i] == keys[i - 1] { continue }
+                if !first { out.push_str(", ") }
+                first = false
+                std.json.push_str(mut out, keys[i])
+                out.push_str(": ")
+                if n.get(keys[i]) is .Some(v) { push_canonical(v, mut out) }
+            }
+            out.push_byte('}')
+        },
+        .Array => {
+            out.push_byte('[')
+            let first = true
+            let items = n.elems()
+            while items.next(n) is .Some(v) {
+                if !first { out.push_str(", ") }
+                first = false
+                push_canonical(v, mut out)
+            }
+            out.push_byte(']')
+        },
+        _ => out.push_str(n.to_value().encode()),
+    }
+}
+
+/// `n` as a key's text: a string as it is, anything else as JSON. `.None` for the values a
+/// caller sends to mean "no user": null, false, zero, and empty text, arrays and objects.
+priv fn user_text(n: std.json.DocNode) -> Option<str> {
+    if n.as_str() is .Some(s) { return if s.len() == 0 { .None } else { .Some(s) } }
+    let text = n.to_value().encode()
+    for empty in ["null", "false", "0", "0.0", "[]", "{}"] {
+        if text == empty { return .None }
+    }
+    .Some(text)
+}
+
+/// The first `count` characters of `text`.
+priv fn first_chars(text: str, count: u64) -> str {
+    let at: u64 = 0
+    let seen: u64 = 0
+    while at < text.len() && seen < count {
+        at += std.text.scalar_len(text.byte(at))
+        seen += 1
+    }
+    text[0..at].clone()
+}
+
+/// The affinity key of a generation request, or `.None` when nothing ties it to a conversation.
+/// A body that is not JSON still counts its session header; a JSON body that is not an object
+/// has no key at all.
+pub fn affinity_key(session: Option<str>, body: [u8], prefix_chars: u64) -> Option<str> {
+    let by_session: Option<str> = if session is .Some(id) && id.len() > 0 { .Some("s:$id") } else { .None }
+    let doc = std.json.Doc.parse_bytes(body) catch { _ => return by_session }
+    let root = doc.root()
+    if !(root.kind() is .Object) { return .None }
+    if by_session is .Some(_) { return by_session }
+    if root.get("user") is .Some(user) {
+        if user_text(user) is .Some(text) { return .Some("u:$text") }
+    }
+    if root.get("messages") is .Some(messages) && messages.at(0) is .Some(_) {
+        let head = std.bytes.Bytes.new()
+        head.push_byte('[')
+        for i in 0..KEY_MESSAGES {
+            if messages.at(i) is .Some(m) {
+                if i > 0 { head.push_str(", ") }
+                push_canonical(m, mut head)
+            }
+        }
+        head.push_byte(']')
+        let digest: [u8; 16] = [0; 16]
+        let _ = try std.crypto.blake2b_into(head.view_of(), mut digest)
+        let key = "m:"
+        for b in digest { key.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
+        return .Some(key)
+    }
+    let .Some(prompt) = root.get("prompt") else { return .None }
+    if prompt.as_str() is .Some(text) { return .Some("p:${first_chars(text, prefix_chars)}") }
+    if prompt.at(0) is .Some(t) && t.kind() is .Number {
+        let key = "t:"
+        let ids = prompt.elems()
+        let count: u64 = 0
+        while count < KEY_TOKENS && ids.next(prompt) is .Some(id) {
+            if count > 0 { key.push(",") }
+            key.push(id.to_value().encode())
+            count += 1
+        }
+        return .Some(key)
+    }
+    .None
+}
+
+/// Ranks `0..n`, the one `key` prefers first. The order depends only on `key` and `n`.
+pub fn rendezvous_order(key: str, n: u64) -> Vec<u64> {
+    let scored: Vec<(u64, u64)> = []
+    for rank in 0..n {
+        let digest: [u8; 8] = [0; 8]
+        let _ = try std.crypto.blake2b_into("$key|$rank", mut digest)
+        scored.push((std.bytes.load_u64_be(digest, 0), rank))
+    }
+    scored.sort_by { a, b => b.0.cmp(a.0) }
+    [s.1 for s in scored]
+}
+
+/// Requests in flight and served so far per rank.
+pub struct Balancer {
+    inflight: Vec<u64>,
+    routed: Vec<u64>,
+    /// Requests that had a key but not their preferred rank.
+    spilled: u64 = 0,
+    /// How far above the mean a rank's in-flight count may go before its conversations spill.
+    slack: f64,
+}
+
+pub fn Balancer.new(ranks: u64, slack: f64) -> Balancer {
+    Balancer { inflight: [0 for _ in 0..ranks], routed: [0 for _ in 0..ranks], slack }
+}
+
+priv fn Balancer.least_loaded(b: Balancer) -> u64 {
+    let best: u64 = 0
+    for r in 0..b.inflight.len() {
+        if b.inflight[r] < b.inflight[best] { best = r }
+    }
+    best
+}
+
+/// The rank for a request with `key`. Counts a spill, but not the request: see `begin`.
+pub fn Balancer.pick(mut b: Balancer, key: Option<str>) -> u64 {
+    let .Some(key) = key else { return b.least_loaded() }
+    let total: u64 = 0
+    for n in b.inflight { total += n }
+    let ranks = b.inflight.len()
+    let cap = (total.to_f64() / ranks.to_f64() * (1.0 + b.slack)).ceil().to_u64() + 2
+    let order = rendezvous_order(key, ranks)
+    for i in 0..ranks {
+        if b.inflight[order[i]] < cap {
+            if i > 0 { b.spilled += 1 }
+            return order[i]
+        }
+    }
+    b.least_loaded()
+}
+
+pub fn Balancer.begin(mut b: Balancer, rank: u64) {
+    b.inflight[rank] += 1
+    b.routed[rank] += 1
+}
+
+pub fn Balancer.end(mut b: Balancer, rank: u64) { b.inflight[rank] -= 1 }
+
+/// The body of `/router/stats`.
+pub fn Balancer.stats(b: Balancer) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("inflight", b.inflight)
+    w.field("routed", b.routed)
+    w.field_u64("spilled", b.spilled)
+    w.end_object()
+    w.finish()
+}

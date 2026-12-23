@@ -1,0 +1,207 @@
+/// `h200 sweep`: engine-neutral throughput measurements against any OpenAI-compatible server.
+///
+/// vLLM's own `vllm bench serve` and multi-turn benchmark generate the load, so every engine is
+/// measured by the same client. This runs them, and scrapes `/metrics` around each run so cache
+/// and drafting counters belong to that run alone.
+namespace h200
+
+/// What `h200 scenarios` prints.
+pub const SCENARIOS_HELP: str = r#"Headline (real text, so DSpark acceptance, Engram hashes and the indexer behave realistically):
+  sharegpt   ShareGPT prompts, natural outputs capped at 1k tokens
+  multiturn  ShareGPT conversations replayed turn by turn (vLLM benchmarks/multi_turn),
+             conversations interleaved, so DP prefix-cache affinity matters
+  mm         chat endpoint, 1 random image + 512 text tokens, 256 out (multimodal path)
+Synthetic (kernel-level A/B only: `random` prompts are consecutive token ids):
+  smoke      512/128, c=8
+  decode     1k/1k     chat 4k/1k     long 32k/1k     prefill 8k/64
+  prefix     16 shared 4k prefixes + 512 unique suffix, 512 out
+
+Environment:
+  HOST/PORT          server address (default 127.0.0.1:8000); point PORT at the affinity
+                     router (8080) to measure routed DP serving
+  MODEL / TOKENIZER  served name (default: first /v1/models entry) / tokenizer path
+  SHAREGPT_PATH      ShareGPT_V3_unfiltered_cleaned_split.json (sharegpt, multiturn)
+  CONCURRENCIES      override the concurrency list, e.g. "256 1024"
+  PROMPTS_MULT       prompts per concurrency level (default 6 x c; min 64, max MAX_PROMPTS=8192)
+  RANGE_RATIO        length jitter for synthetic scenarios (default 0.3), avoids phase-locked waves
+  REPEATS            repeat each point (default 1; use 3 for the final numbers)
+  OUT                results directory (default results/<label>)
+  MT_DIR             vLLM benchmarks/multi_turn dir (default third_party/vllm/benchmarks/multi_turn)
+  BENCH_PY           python with vllm installed (default python3)"#
+
+pub const DEFAULT_SCENARIOS: str = "sharegpt multiturn decode mm"
+
+/// The concurrency levels a scenario runs at, or `.None` for an unknown scenario.
+priv fn default_levels(scenario: str) -> Option<str> {
+    if scenario == "smoke" { return .Some("8") }
+    if scenario == "decode" || scenario == "sharegpt" { return .Some("128 256 512 1024 2048") }
+    if scenario == "chat" { return .Some("128 256 512 1024") }
+    if scenario == "long" { return .Some("16 32 64 128") }
+    if scenario == "prefill" { return .Some("32 64 128") }
+    if scenario == "prefix" { return .Some("64 256 512") }
+    if scenario == "mm" { return .Some("32 64 128 256") }
+    if scenario == "multiturn" { return .Some("128 256 512") }
+    .None
+}
+
+/// Settings shared by every run of a sweep.
+priv struct Sweep {
+    label: str,
+    root: str,
+    out: str,
+    url: str,
+    model: str,
+    tokenizer: str,
+    python: str,
+    prompts_mult: u64,
+    max_prompts: u64,
+    range_ratio: str,
+    sharegpt: Option<str>,
+    multiturn_dir: str,
+}
+
+priv fn random_args(input: str, output: str, ratio: Option<str>) -> Vec<str> {
+    let args: Vec<str> = ["--dataset-name", "random", "--random-input-len", input.clone(), "--random-output-len", output.clone(), "--ignore-eos"]
+    if ratio is .Some(r) { push_all(mut args, ["--random-range-ratio", r.clone()]) }
+    args
+}
+
+priv fn Sweep.sharegpt_file(s: Sweep) -> str fails { Stop } {
+    if s.sharegpt is .Some(path) { return path.clone() }
+    fail Stop { message: "set SHAREGPT_PATH to ShareGPT_V3_unfiltered_cleaned_split.json", code: 2 }
+}
+
+/// The endpoint and dataset arguments `vllm bench serve` needs for `scenario`.
+priv fn Sweep.load_args(s: Sweep, scenario: str) -> Vec<str> fails { Stop } {
+    let args: Vec<str> = if scenario == "mm" {
+        ["--backend", "openai-chat", "--endpoint", "/v1/chat/completions"]
+    } else { ["--backend", "openai", "--endpoint", "/v1/completions"] }
+    let jitter: Option<str> = .Some(s.range_ratio.clone())
+    if scenario == "smoke" { push_all(mut args, random_args("512", "128", .None)) }
+    else if scenario == "decode" { push_all(mut args, random_args("1024", "1024", jitter)) }
+    else if scenario == "chat" { push_all(mut args, random_args("4096", "1024", jitter)) }
+    else if scenario == "long" { push_all(mut args, random_args("32768", "1024", jitter)) }
+    else if scenario == "prefill" { push_all(mut args, random_args("8192", "64", jitter)) }
+    else if scenario == "sharegpt" {
+        push_all(mut args, ["--dataset-name", "sharegpt", "--dataset-path", s.sharegpt_file()?, "--sharegpt-output-len", "1024"])
+    } else if scenario == "prefix" {
+        push_all(mut args, [
+            "--dataset-name", "prefix_repetition", "--prefix-repetition-prefix-len", "4096",
+            "--prefix-repetition-suffix-len", "512", "--prefix-repetition-num-prefixes", "16",
+            "--prefix-repetition-output-len", "512", "--ignore-eos",
+        ])
+    } else if scenario == "mm" {
+        push_all(mut args, [
+            "--dataset-name", "random-mm", "--random-input-len", "512", "--random-output-len", "256",
+            "--random-mm-base-items-per-request", "1", "--ignore-eos", "--random-range-ratio", s.range_ratio.clone(),
+        ])
+    } else { fail Stop { message: "unknown scenario $scenario", code: 2 } }
+    args
+}
+
+/// The `vllm bench serve` command for one point.
+priv fn Sweep.serve_command(s: Sweep, scenario: str, level: u64, name: str) -> Vec<str> fails { Stop } {
+    let prompts = std.num.min(std.num.max(level * s.prompts_mult, 64), s.max_prompts)
+    let argv: Vec<str> = [s.python.clone(), "-m", "vllm.entrypoints.cli.main", "bench", "serve"]
+    push_all(mut argv, ["--base-url", s.url.clone(), "--model", s.model.clone(), "--tokenizer", s.tokenizer.clone(), "--trust-remote-code"])
+    push_all(mut argv, s.load_args(scenario)?)
+    push_all(mut argv, [
+        "--num-prompts", "$prompts", "--max-concurrency", "$level", "--request-rate", "inf",
+        "--num-warmups", "${std.num.min(level, 32)}",
+        "--percentile-metrics", "ttft,tpot,itl,e2el", "--metric-percentiles", "50,90,99",
+        "--save-result", "--result-dir", s.out.clone(), "--result-filename", "$name.json",
+    ])
+    argv
+}
+
+priv fn Sweep.multiturn_command(s: Sweep, level: u64, name: str, conversations: str) -> Vec<str> {
+    [
+        s.python.clone(), "benchmark_serving_multi_turn.py",
+        "--input-file", conversations.clone(), "--model", s.tokenizer.clone(), "--served-model-name", s.model.clone(), "--url", s.url.clone(),
+        "--num-clients", "$level", "--max-active-conversations", "${level * 4}",
+        "--max-num-requests", "${level * s.prompts_mult}", "--limit-max-tokens", "1024",
+        "--send-conversation-id", "--conversation-sampling", "random", "--seed", "0",
+        "--stats-json-output", "${s.out}/$name.multiturn.json",
+    ]
+}
+
+/// The converted ShareGPT conversations, made on first use.
+priv fn Sweep.conversations(s: Sweep, env: std.sys.EnvMap) -> str needs { std.sys.Fs, std.sys.Process } fails { Stop } {
+    let file = "${s.root}/results/.cache/sharegpt_conv_2000.json"
+    if std.sys.Fs.exists(file) ?? false { return file }
+    let source = s.sharegpt_file()?
+    make_dir("${s.root}/results/.cache")?
+    let code = run_shown([
+        s.python.clone(), "convert_sharegpt_to_openai.py", source, file.clone(),
+        "--max-items", "2000", "--min-turns", "4", "--model", s.tokenizer.clone(),
+    ], s.multiturn_dir, env)?
+    if code != 0 { fail Stop { message: "converting ShareGPT conversations failed (status $code)" } }
+    file
+}
+
+/// Saves the server's counters, or an empty page when it has none, so a run is never lost to it.
+priv fn scrape(origin: Origin, path: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Stop } {
+    let page = fetch(origin, Call { method: "GET", path: "/metrics" }, 30 * SECOND_NS)?
+    write_text(path, if page.error is .None { page.body } else { "" })?
+}
+
+/// An absolute form of `path`, because the multi-turn benchmark runs in its own directory.
+priv fn absolute(path: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.resolve(path)).ok() ?? path.clone() }
+
+pub fn sweep(label: str, scenarios: Vec<str>, env: std.sys.EnvMap) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop }
+{
+    let names = if scenarios.len() > 0 { scenarios.clone() } else { std.text.split_whitespace(DEFAULT_SCENARIOS) }
+    // Check everything the caller typed before the first run, which can take an hour.
+    let plan: Vec<(str, Vec<u64>)> = []
+    for n in names {
+        let .Some(usual) = default_levels(n) else { fail Stop { message: "unknown scenario $n", code: 2 } }
+        let levels: Vec<u64> = []
+        for word in std.text.split_whitespace(setting_or(env, "CONCURRENCIES", usual)) {
+            let level = std.text.parse_u64(word) ?? 0
+            if level == 0 { fail Stop { message: "CONCURRENCIES must be whole numbers above 0, got '$word'", code: 2 } }
+            levels.push(level)
+        }
+        plan.push((n.clone(), levels))
+    }
+    let repeats = number_or(env, "REPEATS", 1)?
+    let root = find_root(env)?
+    let out = setting_or(env, "OUT", "$root/results/$label")
+    let url = "http://${setting_or(env, "HOST", "127.0.0.1")}:${setting_or(env, "PORT", "8000")}"
+    let origin = Origin.parse(url)?
+    let model = if setting(env, "MODEL") is .Some(m) { m } else { first_model(origin)? }
+    let tokenizer = setting_or(env, "TOKENIZER", setting_or(env, "MODEL_PATH", model))
+    make_dir(out)?
+    let s = Sweep {
+        label: label.clone(), root: root.clone(), out: absolute(out), url, model, tokenizer: tokenizer.clone(),
+        python: setting_or(env, "BENCH_PY", "python3"),
+        prompts_mult: number_or(env, "PROMPTS_MULT", 6)?, max_prompts: number_or(env, "MAX_PROMPTS", 8192)?,
+        range_ratio: setting_or(env, "RANGE_RATIO", "0.3"),
+        sharegpt: if setting(env, "SHAREGPT_PATH") is .Some(p) { .Some(absolute(p)) } else { .None },
+        multiturn_dir: setting_or(env, "MT_DIR", "$root/third_party/vllm/benchmarks/multi_turn"),
+    }
+    for item in plan { if (item.0 == "sharegpt" || item.0 == "multiturn") && s.sharegpt is .None { let _ = s.sharegpt_file()? } }
+
+    let facts = "date: ${std.time.format_rfc3339(std.sys.Clock.wall())}\nlabel: $label\nmodel: ${s.model}\nendpoint: ${s.url}\n"
+    if output_of(["nvidia-smi", "--query-gpu=index,name,memory.total,driver_version,clocks.max.sm", "--format=csv,noheader"]) is .Some(gpus) { facts.push(gpus) }
+    write_text("${s.out}/env.txt", facts)?
+    let _ = try std.sys.Fs.copy_file("$root/results/.last_server_cmd", "${s.out}/server_cmd.txt")
+
+    let failures: u64 = 0
+    for item in plan {
+        for level in item.1 {
+            for r in 1..repeats + 1 {
+                let name = if repeats > 1 { "${item.0}_c${level}_r$r" } else { "${item.0}_c$level" }
+                say_line("=== [$label] $name ===")
+                scrape(origin, "${s.out}/$name.before.prom")?
+                let code = if item.0 == "multiturn" {
+                    run_logged(s.multiturn_command(level, name, s.conversations(env)?), s.multiturn_dir, env, "${s.out}/$name.log")?
+                } else { run_logged(s.serve_command(item.0, level, name)?, "", env, "${s.out}/$name.log")? }
+                if code != 0 { say_line("!!! $name failed with status $code (see log)"); failures += 1 }
+                scrape(origin, "${s.out}/$name.after.prom")?
+            }
+        }
+    }
+    say(summarize(s.out, .None, number_or(env, "NUM_GPUS", 4)?)?)
+    if failures > 0 { say_line("!!! $failures run(s) failed"); 1 } else { 0 }
+}

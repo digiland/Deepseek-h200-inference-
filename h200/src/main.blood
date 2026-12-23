@@ -1,0 +1,155 @@
+namespace h200
+
+/// Serve, route, benchmark and check DeepSeek-V4.1-Flash on 4x H200.
+@derive(cli.Command)
+@cli.Command(name: "h200", version: "0.1.0")
+pub enum Command {
+    @cli.Command(help: "Start a serving profile (`h200 profiles` lists them and their settings)")
+    Launch {
+        @cli.Command(positional: true, help: "vllm or sglang")
+        engine: Engine,
+        @cli.Command(positional: true, help: "Profile name")
+        profile: str,
+        @cli.Command(help: "Print the command and start nothing")
+        dry_run: bool,
+    },
+    @cli.Command(help: "List the serving profiles and the environment settings they read")
+    Profiles,
+    @cli.Command(help: "Run the prefix-affinity proxy in front of a data-parallel server")
+    Router {
+        @cli.Command(last_wins: true, default: "http://127.0.0.1:8000", value_name: "URL", help: "server to forward to")
+        upstream: str,
+        @cli.Command(last_wins: true, default: "8080", value_name: "PORT", help: "port to listen on, on every interface")
+        port: u16,
+        @cli.Command(last_wins: true, default: "4", value_name: "N", help: "data-parallel ranks behind the server")
+        dp: u64,
+        @cli.Command(last_wins: true, default: "0.25", value_name: "F", help: "allowed in-flight excess over the mean before a conversation spills to its next rank")
+        slack: f64,
+        @cli.Command(last_wins: true, default: "2048", value_name: "N", help: "characters of a /v1/completions string prompt used for the key (chat messages are hashed in full)")
+        prefix_chars: u64,
+    },
+    @cli.Command(help: "Tabulate a results directory, or compare two (NUM_GPUS sets the per-GPU column, default 4)")
+    Summarize {
+        @cli.Command(positional: true, help: "Results directory, such as results/vllm-baseline")
+        dir: str,
+        @cli.Command(positional: true, help: "Second directory to compare against the first")
+        other: Option<str>,
+    },
+    @cli.Command(help: "Check that a running server reports token counts and prefix-cache hits for each request")
+    CheckUsage {
+        @cli.Command(last_wins: true, value_name: "URL", help: "server or router (default http://127.0.0.1:PORT, with PORT from the environment or 8000)")
+        base_url: Option<str>,
+        @cli.Command(last_wins: true, value_name: "NAME", help: "model name (default: MODEL from the environment, else the first one served)")
+        model: Option<str>,
+        @cli.Command(last_wins: true, value_name: "FILE", help: "write the numbers here as JSON")
+        save: Option<str>,
+    },
+    @cli.Command(help: "Check a running server's output quality, optionally against an earlier result")
+    QualityGate {
+        @cli.Command(last_wins: true, value_name: "URL", help: "server or router (default http://127.0.0.1:PORT, with PORT from the environment or 8000)")
+        base_url: Option<str>,
+        @cli.Command(last_wins: true, value_name: "NAME", help: "model name (default: MODEL from the environment, else the V4.1 Flash name)")
+        model: Option<str>,
+        @cli.Command(last_wins: true, value_name: "FILE", help: "where to write the result")
+        save: str,
+        @cli.Command(long: "ref", last_wins: true, value_name: "FILE", help: "an earlier result to compare with")
+        reference: Option<str>,
+        @cli.Command(long: "gsm8k-n", last_wins: true, default: "400", value_name: "N", help: "GSM8K questions to ask (0 skips them)")
+        gsm8k_n: u64,
+        @cli.Command(long: "gsm8k-path", last_wins: true, value_name: "FILE", help: "GSM8K test.jsonl (default: downloaded once)")
+        gsm8k_path: Option<str>,
+        @cli.Command(long: "gsm8k-max-tokens", last_wins: true, default: "4096", value_name: "N", help: "token limit per answer")
+        gsm8k_max_tokens: u64,
+        @cli.Command(last_wins: true, default: "128", value_name: "N", help: "requests in flight")
+        concurrency: u64,
+        @cli.Command(last_wins: true, default: "2.0", value_name: "POINTS", help: "largest GSM8K drop allowed")
+        max_acc_drop: f64,
+        @cli.Command(last_wins: true, default: "0.3", value_name: "F", help: "least greedy-token prefix agreement with --ref. TP and DP layouts already differ numerically, so GSM8K is the real gate")
+        min_agreement: f64,
+    },
+    @cli.Command(help: "Measure throughput and latency of a running server (`h200 scenarios` lists what it runs)")
+    Sweep {
+        @cli.Command(positional: true, help: "Tag such as vllm-baseline; results go to results/<label>/")
+        label: str,
+        @cli.Command(positional: true, help: "Scenarios (default: sharegpt multiturn decode mm)")
+        scenarios: Vec<str>,
+    },
+    @cli.Command(help: "List the sweep scenarios and the environment settings they read")
+    Scenarios,
+    @cli.Command(help: "Run serving profiles back to back and compare them (`h200 ladder-help` explains entries)")
+    Ladder {
+        @cli.Command(positional: true, help: "<engine>:<profile>[;KEY=VALUE...] entries (default: the core ladder)")
+        entries: Vec<str>,
+    },
+    @cli.Command(help: "Explain ladder entries and settings")
+    LadderHelp,
+    @cli.Command(help: "Print everything about this node that affects inference speed")
+    CheckNode,
+    @cli.Command(help: "Build, start, follow or remove a serving container")
+    Docker {
+        @cli.Command(positional: true, help: "build, up, logs or down")
+        action: DockerAction,
+        @cli.Command(positional: true, help: "vllm or sglang")
+        engine: Engine,
+        @cli.Command(positional: true, help: "Profile, for up")
+        profile: Option<str>,
+    },
+    @cli.Command(help: "Measure on the real checkpoint how lossy MXFP8 to 128x128 block-FP8 re-blocking is")
+    ReblockReport {
+        @cli.Command(positional: true, help: "Checkpoint directory")
+        model_dir: str,
+        @cli.Command(last_wins: true, value_name: "FILE", help: "CSV with one row per tensor")
+        out: Option<str>,
+        @cli.Command(last_wins: true, default: "0", value_name: "N", help: "stop after N tensors (0 = all)")
+        limit: u64,
+        @cli.Command(last_wins: true, default: "0.005", value_name: "F", help: "whole-matrix relative error limit")
+        threshold: f64,
+        @cli.Command(last_wins: true, default: "0.1", value_name: "F", help: "worst 1x32 group relative error limit")
+        group_threshold: f64,
+    },
+}
+
+/// The server a client command talks to when none is named.
+priv fn local_url(env: std.sys.EnvMap, given: Option<str>) -> str {
+    if given is .Some(url) { return url.clone() }
+    "http://${setting_or(env, "HOST", "127.0.0.1")}:${setting_or(env, "PORT", "8000")}"
+}
+
+priv fn run(command: Command) -> u8 needs { std.sys.Host, std.sys.ProcSys } fails { Stop } {
+    let env = current_env()
+    match command {
+        .Launch { engine, profile, dry_run } =>
+            launch(engine, profile, dry_run || setting_or(env, "DRY_RUN", "0") == "1", move env)?,
+        .Router { upstream, port, dp, slack, prefix_chars } => router(upstream, port, dp, slack, prefix_chars)?,
+        .Summarize { dir, other } => { say(summarize(dir, other, number_or(env, "NUM_GPUS", 4)?)?); 0 },
+        .CheckUsage { base_url, model, save } =>
+            check_usage(local_url(env, base_url), if model is .Some(m) { .Some(m.clone()) } else { setting(env, "MODEL") }, save)?,
+        .QualityGate { base_url, model, save, reference, gsm8k_n, gsm8k_path, gsm8k_max_tokens, concurrency, max_acc_drop, min_agreement } => {
+            let name: str = if model is .Some(m) { m.clone() } else { setting_or(env, "MODEL", DEFAULT_SERVED_NAME) }
+            quality_gate(QualityConfig {
+                url: local_url(env, base_url), model: name, save: save.clone(), reference: reference.clone(),
+                gsm8k_n, gsm8k_path: gsm8k_path.clone(),
+                gsm8k_max_tokens, concurrency, max_acc_drop, min_agreement,
+            }, env)?
+        },
+        .Sweep { label, scenarios } => sweep(label, scenarios, env)?,
+        .Scenarios => { say_line(SCENARIOS_HELP); 0 },
+        .Ladder { entries } => ladder(entries, move env)?,
+        .LadderHelp => { say_line(LADDER_HELP); 0 },
+        .CheckNode => { check_node(env)?; 0 },
+        .Docker { action, engine, profile } => docker(action, engine, profile, env)?,
+        .ReblockReport { model_dir, out, limit, threshold, group_threshold } =>
+            reblock_report(model_dir, out, limit, threshold, group_threshold)?,
+        .Profiles => { say_line(PROFILES_HELP); 0 },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host, std.sys.ProcSys } {
+    let command: Command = try { cli.try_parse_env_as<Command>("h200", "0.1.0")? } catch { u => return cli.report(u) }
+    try { run(command)? } catch {
+        Stop { message, code } => {
+            std.sys.Stdio.eprintln("h200: $message")
+            code
+        },
+    }
+}

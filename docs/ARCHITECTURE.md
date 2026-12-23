@@ -9,7 +9,7 @@
 - **Route each conversation to the DP rank that holds its cache.**
 - Run the dense layers in **FP8 instead of BF16** (new code in `h200opt/`). This is quality-gated and is the smallest of the levers.
 
-Then measure on the node with `scripts/ladder.sh`. SGLang runs as a cross-check.
+Then measure on the node with `h200 ladder`. SGLang runs as a cross-check.
 
 Everything here comes from reading the code in `third_party/` at the pinned commits (vLLM `bafe5cc`, SGLang `42f4b39`, DeepInfer `a679bb8`, FlashInfer `42bbaf1`). **Nothing has been measured on H200 yet.** The numbers are estimates for the first run to confirm or kill. An independent review (§9) corrected several of them.
 
@@ -78,7 +78,7 @@ Below roughly T≈300 a step is bound by weight bandwidth and fixed overhead. Ab
 | 1 | **Batch budget**: `--max-num-seqs`, CUDA graphs covering seqs×(1+k), 128K context (shrinks the 1M-wide indexer buffer) | Keeps GPUs in the compute-bound regime. The recipe default is **128 sequences for the whole node** | Large. This alone is why the verbatim recipe is a weak baseline, hence the `tp4-tuned*` baselines | `NODE_SEQS`, all tuned profiles |
 | 2 | **DSpark** (5 drafts, adaptive verification, batch-size schedule) | 1 weight pass → about 3–3.5 tokens per sequence | Large at low/mid batch, ≈neutral at the compute-bound roofline (§3) | `*-spec`, `SPEC_SCHEDULE` |
 | 3 | **DP4 attention + EP4 + SM90 MegaMoE** | No per-sublayer TP all-reduces (80 per step); full-size dense GEMMs; MegaMoE fuses EP dispatch + FP8×FP4 grouped GEMM + combine and overlaps comms. vLLM ships it for SM90; the recipe enables it only on Blackwell | Medium–large at high batch. The cost: replicated dense weights, a cache split per rank, and every rank waiting for the slowest each step | `dep4-mega*`, `max*` |
-| 4 | **Prefix-affinity routing across DP ranks** | vLLM's DP balancer is least-loaded per request, so turn 2 of a chat finds its cache about 25% of the time. `serve/router/affinity_router.py` pins conversations to a rank (`X-data-parallel-rank`) with bounded load | Large for multi-turn / shared-system-prompt traffic, none for one-shot prompts | `ROUTER=1` (default for DP) |
+| 4 | **Prefix-affinity routing across DP ranks** | vLLM's DP balancer is least-loaded per request, so turn 2 of a chat finds its cache about 25% of the time. `h200 router` pins conversations to a rank (`X-data-parallel-rank`) with bounded load | Large for multi-turn / shared-system-prompt traffic, none for one-shot prompts | `ROUTER=1` (default for DP) |
 | 5 | **All-to-all backend and EPLB** | `auto` = allgather_reducescatter on H200 for the non-mega path; EPLB rebalances hot experts | Small–medium; real traffic is skewed | `EXTRA_ARGS=--all2all-backend ...`, `EPLB=1` |
 | 6 | **FP8 dense GEMMs on SM90** (new: `h200opt`) | Re-blocks the 32×32 power-of-two scales into DeepGEMM SM90's 128×128 layout. Weights are exact except values pushed into FP8 subnormals, **but activations become FP8 too**, so expect ~2–3% relative error per GEMM | **5–10%** end to end, about 8 GB/GPU freed. **Quality-gated** (§7). Indexer and compressor excluded by default | `max*` |
 | 7 | Rust frontend | Python (de)tokenization bottlenecks at thousands of streams | Small–medium at high concurrency | all profiles |
@@ -136,14 +136,14 @@ All DP profiles are benchmarked through the affinity router.
 - `REPEATS=3` for the numbers you quote.
 
 **Success:**
-- Peak output tok/s per headline scenario, each config at its best concurrency (`bench/summarize.py` prints peak-vs-peak).
+- Peak output tok/s per headline scenario, each config at its best concurrency (`h200 summarize` prints peak-vs-peak).
 - At least 2× vs the best baseline row.
 - A passing quality gate.
 - TPOT reported at the operating point.
 
 ## 7. Quality gate and risks
 
-`bench/quality_gate.py` runs after every profile. It records:
+`h200 quality-gate` runs after every profile. It records:
 - greedy top-5 logprobs on 64 fixed prompts;
 - GSM8K accuracy (n=400, temperature 0).
 
@@ -155,16 +155,16 @@ Each later profile is compared with a reference (`QUALITY_REF`, default the firs
 | Adaptive verification unavailable with SM90 varlen graphs | Startup error | `ADAPTIVE=0` (SM90 then also uses the fused Markov draft sampler) |
 | FP8 dense accuracy | Quality gate fails | Narrow it: `H200OPT_MXFP8_EXCLUDE='indexer\|compressor\|wq_a\|wkv'` (keep wq_b/wo_b only), or drop the plugin |
 | FP8 path silently not taken | `max` ≈ `dep4-mega-spec` | Strict mode (default) fails startup if the backend is requested but unusable; the Docker build runs `python -m h200opt.check` |
-| Host RAM / pinned memory | OOM or `cudaHostRegister` failure at load | Check `ulimit -l`, `df -h /dev/shm`, free RAM (`check_node.sh`) |
+| Host RAM / pinned memory | OOM or `cudaHostRegister` failure at load | Check `ulimit -l`, `df -h /dev/shm`, free RAM (`h200 check-node`) |
 | DSpark hurts at the highest concurrency | `max` < `max-nospec` | `SPEC_SCHEDULE='[[1,64,5],[65,128,3],[129,1024,1]]'` |
 | DP rank imbalance / expert skew | p99 TPOT ≫ p50; router `/router/stats` uneven | Router `--slack`, `EPLB=1` |
 | vLLM image drift | Behaviour changes between runs | Pin the image (`docker/Dockerfile.vllm` header) |
 
 ## 8. What I need back from the first run
 
-1. `scripts/check_node.sh > results/node_info.txt 2>&1`: topology, driver, host RAM, `/dev/shm`, memlock.
-2. Inside the image: `python3 tools/reblock_report.py /model --out results/reblock.csv` (weight re-block error on the real checkpoint), and the GPU kernel test (FP8 vs BF16 speed and error per shape).
-3. `scripts/ladder.sh` (core). Send `results/*/summary.md`, `results/compare_*.md`, `results/quality-*.txt`, and `results/server-*.log` for any profile that failed.
+1. `bin/h200 check-node > results/node_info.txt 2>&1`: topology, driver, host RAM, `/dev/shm`, memlock.
+2. Inside the image: `h200 reblock-report /model --out results/reblock.csv` (weight re-block error on the real checkpoint), and the GPU kernel test (FP8 vs BF16 speed and error per shape).
+3. `h200 ladder` (core). Send `results/*/summary.md`, `results/compare_*.md`, `results/quality-*.txt`, and `results/server-*.log` for any profile that failed.
 
 ## 9. Review log
 
@@ -174,7 +174,7 @@ An independent review (Fable) of the first version found these problems, all fix
 |---|---|
 | SGLang `dpa4*` couldn't start: `--enable-dp-attention` was removed in SGLang 1.0, and `--dp-size` now means model replicas | `--attn-dp-size 4` |
 | The verbatim-recipe baseline (128 seqs) made "2×" nearly automatic; `tp4-spec` changed 5 things at once | Added `baseline-spec`, `tp4-tuned`, `tp4-tuned-spec`; one node-wide `NODE_SEQS` for every profile |
-| "FP8 dense is exact" was wrong (activations go FP8 too); no quality gate | Docs corrected; `bench/quality_gate.py` runs per profile; indexer/compressor excluded by default; per-1×32-group error threshold added |
+| "FP8 dense is exact" was wrong (activations go FP8 too); no quality gate | Docs corrected; `h200 quality-gate` runs per profile; indexer/compressor excluded by default; per-1×32-group error threshold added |
 | `max` could silently run BF16 | Strict mode, plus a build-time `h200opt.check` |
 | Spec-decode ranking contradicted the roofline; `max-nospec` was capped at 256 seqs/rank | §3 rewritten with fixed per-step overhead; NODE_SEQS sweep to 4096; spec schedule variant |
 | Bench used arange-token prompts, phase-locked lengths, cumulative metrics, and no `mm` | Real-text headline scenarios, length jitter, per-run metric deltas, repeats, `mm` in the defaults |

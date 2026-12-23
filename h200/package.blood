@@ -1,0 +1,16 @@
+/// `h200`: the serving, benchmarking and routing tools for DeepSeek-V4.1-Flash on H200, as one binary.
+Package {
+    name: "h200"
+    src: "src"
+    entry: "h200.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    // `launch` replaces itself with the server.
+    ffi: Ffi { symbols: ["execve"] }
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

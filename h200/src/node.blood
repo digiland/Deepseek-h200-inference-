@@ -1,0 +1,69 @@
+/// `h200 check-node`: everything about the node that affects inference speed. Run it once before
+/// benchmarking and keep the output: `h200 check-node > results/node_info.txt 2>&1`.
+namespace h200
+
+/// Asks one Python which engine packages it has. Only Python can answer that.
+priv const PYTHON_PROBE: str = r#"import importlib, sys
+print("python", sys.version.split()[0], sys.executable)
+for m in ["torch", "triton", "vllm", "sglang", "flashinfer", "deep_gemm", "deep_ep", "flash_mla", "sgl_kernel", "transformers", "nixl"]:
+    try:
+        mod = importlib.import_module(m)
+        print(f"  {m:14s} {getattr(mod, '__version__', 'ok')}")
+    except Exception as e:
+        print(f"  {m:14s} MISSING ({type(e).__name__})")
+try:
+    import torch
+    print("  cuda", torch.version.cuda, "devices", torch.cuda.device_count(),
+          [torch.cuda.get_device_capability(i) for i in range(torch.cuda.device_count())])
+except Exception as e:
+    print("  torch cuda check failed:", e)"#
+
+priv fn section(title: str) needs { std.sys.Stdio } { say("\n===== $title =====\n") }
+
+/// Prints the lines of `argv`'s output that `keep` accepts, at most `limit` of them.
+priv fn show(argv: Vec<str>, limit: u64, keep: str -> bool) needs { std.sys.Process, std.sys.Stdio } {
+    let .Some(text) = output_of(argv) else { say_line("${argv[0]}: not available"); return }
+    let shown: u64 = 0
+    for line in text.lines() {
+        if shown < limit && keep(line) { say_line(line); shown += 1 }
+    }
+}
+
+priv fn has_any(line: str, words: Vec<str>) -> bool {
+    for w in words { if line.contains(w) { return true } }
+    false
+}
+
+pub fn check_node(env: std.sys.EnvMap) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let all: u64 = 100_000
+    section("GPUs")
+    show(["nvidia-smi", "--query-gpu=index,name,pci.bus_id,memory.total,power.limit,clocks.max.sm,clocks.max.mem,persistence_mode,mig.mode.current,ecc.mode.current", "--format=csv"], all) { _ => true }
+    section("Driver / CUDA")
+    show(["nvidia-smi"], 4) { _ => true }
+    if std.sys.which("nvcc", .AllowScripts) is .Some(_) { show(["nvcc", "--version"], all) { l => has_any(l, ["release", "Build"]) } }
+    section("Topology (want NV18 between every GPU pair)")
+    show(["nvidia-smi", "topo", "-m"], all) { _ => true }
+    section("NVLink status GPU0")
+    show(["nvidia-smi", "nvlink", "--status", "-i", "0"], 20) { _ => true }
+    section("Fabric manager (required for NVSwitch systems)")
+    say_line((output_of(["systemctl", "is-active", "nvidia-fabricmanager"]) ?? "systemctl unavailable / not running").trim())
+    section("CPU / NUMA / memory")
+    show(["lscpu"], all) { l => has_any(l, ["Model name", "Socket", "NUMA node", "Thread", "Core"]) }
+    show(["free", "-g"], all) { _ => true }
+    if std.sys.which("numactl", .AllowScripts) is .Some(_) { show(["numactl", "-H"], 20) { _ => true } }
+    section("Host memory for the Engram tables (~190 GiB pinned, shared across DP ranks)")
+    let limits = (try read_text("/proc/self/limits")).ok() ?? ""
+    for line in limits.lines() { if line.starts_with("Max locked memory") { say_line("$line  (want: unlimited)") } }
+    // Used if vLLM falls back to /dev/shm sharing: needs ~190 GiB free.
+    show(["df", "-h", "/dev/shm"], all) { _ => true }
+    show(["cat", "/proc/meminfo"], all) { l => has_any(l, ["MemTotal", "MemAvailable", "HugePages_Total", "Hugepagesize"]) }
+    show(["cat", "/sys/kernel/mm/transparent_hugepage/enabled"], 1) { _ => true }
+    section("Clocks currently applied (throttling?)")
+    show(["nvidia-smi", "-q", "-d", "PERFORMANCE"], 40) { l => has_any(l, ["GPU 0", "Idle", "Thermal", "Power", "HW Slowdown"]) }
+    section("Python env")
+    for python in std.text.split_whitespace(setting_or(env, "PYTHONS", "python python3")) {
+        if std.sys.which(python, .AllowScripts) is .Some(_) { show([python.clone(), "-c", PYTHON_PROBE], all) { _ => true } }
+    }
+    section("Disk (model is ~510 GB)")
+    show(["df", "-h", setting_or(env, "MODEL_PATH", setting_or(env, "HOME", "/"))], all) { _ => true }
+}

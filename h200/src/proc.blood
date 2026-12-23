@@ -1,0 +1,71 @@
+/// Running other programs: with this process's streams, with output kept, or with output both
+/// shown and saved.
+namespace h200
+
+/// `env` as the `KEY=value` list a child process takes.
+pub fn env_entries(env: std.sys.EnvMap) -> Vec<str> {
+    [
+        "${std.text.from_utf8_lossy(e.key.view_of())}=${std.text.from_utf8_lossy(e.value.view_of())}"
+        for e in env.entries_bytes()
+    ]
+}
+
+/// The status a shell would report for `exit`.
+pub fn exit_code(exit: std.sys.Exit) -> u8 {
+    match exit {
+        .Code { code } => code,
+        .Signal { number } => if number < 128 { 128 + number } else { 255 },
+        .Unknown => 1,
+    }
+}
+
+priv fn command_of(argv: Vec<str>, cwd: str, env: std.sys.EnvMap) -> std.sys.Command {
+    let cmd = std.sys.argv_command(argv)
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(env_entries(env))
+    cmd
+}
+
+/// Runs `argv` with this process's streams and returns its status.
+pub fn run_shown(argv: Vec<str>, cwd: str, env: std.sys.EnvMap) -> u8 needs { std.sys.Process } fails { Stop } {
+    let cmd = command_of(argv, cwd, env)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let out = std.sys.Process.run_status(cmd) catch { e => fail Stop.io("running ${argv[0]}", e) }
+    exit_code(out.status)
+}
+
+/// What `argv` printed, or `.None` when it is missing or fails.
+pub fn output_of(argv: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(argv)
+    // `argv_command` drops stdout unless told otherwise.
+    cmd.stdout = .Capture
+    match (try std.sys.Process.run(cmd)).ok() {
+        .Some(out) => .Some(out.stdout),
+        .None => .None,
+    }
+}
+
+/// Runs `argv`, sending its stdout and stderr both to the file `log` and to this process's stdout.
+pub fn run_logged(argv: Vec<str>, cwd: str, env: std.sys.EnvMap, log: str) -> u8
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Stop }
+{
+    let file = std.sys.Fs.open(log, .Truncate) catch { e => fail Stop.io("creating $log", e) }
+    defer { let _ = try std.sys.Fs.close(move file) }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: false, reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(command_of(argv, cwd, env), options) catch {
+        e => fail Stop.io("starting ${argv[0]}", e),
+    }
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let n = child.read_stdout_some(mut chunk) ?? 0
+        if n == 0 { break }
+        let _ = try std.sys.Fs.write_all(file, chunk.view_of())
+        say(std.text.from_utf8_lossy(chunk.view_of()))
+    }
+    let exit = child.wait() catch { e => fail Stop.io("waiting for ${argv[0]}", e) }
+    exit_code(exit)
+}

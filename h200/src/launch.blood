@@ -1,0 +1,346 @@
+/// `h200 launch`: server command lines for DeepSeek-V4.1-Flash-1017 on 4x H200.
+///
+/// vLLM baselines. Claim the 2x against the strongest of these, not the verbatim recipe:
+///   baseline         vLLM recipe for H200, verbatim: TP4 + Engram on host, model-default
+///                    context (1M) and scheduler defaults (128 seqs). No spec decode.
+///   baseline-spec    the recipe plus its own `spec_decoding` feature (DSpark 5, adaptive)
+///   tp4-tuned        TP4 with the same scheduler budget as the tuned DP profiles
+///                    (128K context, NODE_SEQS sequences, graphs sized to match). No spec.
+///   tp4-tuned-spec   tp4-tuned + DSpark
+/// The vLLM ladder. Each step adds one lever on top of the previous one:
+///   dep4             DP4 attention + EP4 experts (MoE: Humming W4A8; all2all: auto =
+///                    allgather_reducescatter on H200)
+///   dep4-mega        + DeepGEMM SM90 MegaMoE (fused EP dispatch/GEMM/combine)
+///   dep4-mega-spec   + DSpark
+///   max              + native FP8 dense GEMMs (h200opt plugin; gate with `h200 quality-gate`)
+///   max-nospec       max without DSpark (very high concurrency; raise NODE_SEQS to 2048-4096)
+///
+/// SGLang:
+///   baseline         InferenceX's H200 TP4 recipe: TP4, Marlin W4A16, DSpark 5, graph bs<=64
+///   dpa4             attention DP4 (SGLang pads TP-sharded heads to 64, DP avoids it) + EP4 +
+///                    FlashInfer MXFP4 MoE with FP8 activations + DSpark, graphs to bs 256.
+///                    Bounded replay with attention DP requires moe_a2a_backend none|megamoe.
+///   dpa4-nospec      dpa4 without DSpark
+///   dpa4-hicache     dpa4 + hierarchical (host-memory) prefix cache
+namespace h200
+
+/// The serving engine a command is about.
+@derive(Copy, Eq, cli.Value)
+pub enum Engine {
+    Vllm,
+    Sglang,
+}
+
+pub fn Engine.name(e: Engine) -> str {
+    match e {
+        .Vllm => "vllm",
+        .Sglang => "sglang",
+    }
+}
+
+/// What `h200 profiles` prints.
+pub const PROFILES_HELP: str = r#"vLLM profiles:   baseline, baseline-spec, tp4-tuned, tp4-tuned-spec, dep4, dep4-mega,
+                 dep4-mega-spec, max, max-nospec
+SGLang profiles: baseline, dpa4, dpa4-nospec, dpa4-hicache
+
+Environment, both engines:
+  MODEL_PATH       checkpoint dir (default: deepseek-ai/DeepSeek-V4.1-Flash-1017)
+  SERVED_NAME, PORT (8000)
+  EXTRA_ARGS       appended, e.g. --attention-config '{"backend":"FLASHMLA_SPARSE_DSV41"}'
+                   Quotes work as in a shell. $variables and $(commands) are not expanded.
+  REQUEST_DETAILS  1 (default) -> each response's usage says how many prompt tokens came from
+                   the prefix cache; vLLM adds the request's own timings. 0 turns it off.
+  DRY_RUN          1 -> print the command, start nothing (same as --dry-run)
+Environment, vLLM:
+  FORCE_USAGE      1 -> streams carry usage even when the client did not ask for it with
+                   stream_options.include_usage (adds usage to every chunk)
+  NODE_SEQS        max concurrent sequences for the whole node (default 1024). DP profiles
+                   give each of the 4 ranks NODE_SEQS/4, TP4 profiles get all of it.
+  MAX_MODEL_LEN    131072 for tuned profiles (baselines keep the model default unless set)
+  MAX_BATCHED      max-num-batched-tokens per engine (8192)
+  GPU_UTIL         0.92
+  SPEC_K           DSpark drafts (5)
+  SPEC_SCHEDULE    num_speculative_tokens_per_batch_size, e.g. [[1,64,5],[65,192,3],[193,1024,1]]
+  ADAPTIVE         1 (adaptive verification) / 0
+  ENGRAM_CFG       engram config JSON (default {"cpu_offload":true})
+  TEXT_ONLY        1 -> --language-model-only (drops the vision tower)
+  INDEXER_BF16     1 -> BF16 indexer logits
+  EPLB             1 -> --enable-eplb (DP profiles)
+Environment, SGLang:
+  CONTEXT_LEN (131072), MAX_RUNNING (per DP rank, 256), MEM_FRAC (0.85), CHUNK (8192),
+  GRAPH_BS (256), DSPARK_BLOCK (5), MOE_PRECISION (fp8|default)"#
+
+priv const DEFAULT_MODEL: str = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+pub const DEFAULT_SERVED_NAME: str = "deepseek-ai/DeepSeek-V4.1-Flash"
+
+/// The largest CUDA graph batch vLLM captures.
+priv const MAX_GRAPH_BATCH: u64 = 8192
+
+priv const RECIPE_ENGRAM: str = r#"{"cpu_offload":true}"#
+/// The recipe's `features.spec_decoding` for NVIDIA, verbatim.
+priv const RECIPE_SPEC: str = r#"{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":true}"#
+
+priv const KERNELS_MEGA: str = r#"{"moe_backend":"deep_gemm_mega_moe"}"#
+priv const KERNELS_MEGA_FP8: str = r#"{"moe_backend":"deep_gemm_mega_moe","linear_backend_per_quant":{"mxfp8":"deep_gemm"}}"#
+
+pub fn push_all(mut argv: Vec<str>, words: Vec<str>) {
+    for w in words { argv.push(w.clone()) }
+}
+
+/// Which parallel layout a vLLM profile uses.
+@derive(Copy, Eq)
+priv enum Layout { Tp4, Dep4 }
+
+/// One tuned vLLM profile: the layout and which levers are on.
+@derive(Copy)
+priv struct Tuned {
+    layout: Layout,
+    spec: bool = false,
+    mega: bool = false,
+    fp8: bool = false,
+}
+
+priv fn tuned_profile(profile: str) -> Option<Tuned> {
+    if profile == "tp4-tuned" { return .Some(Tuned { layout: .Tp4 }) }
+    if profile == "tp4-tuned-spec" { return .Some(Tuned { layout: .Tp4, spec: true }) }
+    if profile == "dep4" { return .Some(Tuned { layout: .Dep4 }) }
+    if profile == "dep4-mega" { return .Some(Tuned { layout: .Dep4, mega: true }) }
+    if profile == "dep4-mega-spec" { return .Some(Tuned { layout: .Dep4, mega: true, spec: true }) }
+    if profile == "max" { return .Some(Tuned { layout: .Dep4, mega: true, spec: true, fp8: true }) }
+    if profile == "max-nospec" { return .Some(Tuned { layout: .Dep4, mega: true, fp8: true }) }
+    .None
+}
+
+/// Whether `profile` runs data-parallel ranks, each with its own prefix cache.
+pub fn is_data_parallel(engine: Engine, profile: str) -> bool {
+    engine == .Vllm && (tuned_profile(profile) is .Some(t) && t.layout == .Dep4)
+}
+
+/// The DSpark settings as JSON, with `SPEC_SCHEDULE` added when it is set.
+priv fn spec_config(env: std.sys.EnvMap, drafts: u64) -> str fails { Stop } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("method", "dspark")
+    w.field_u64("num_speculative_tokens", drafts)
+    w.field_str("draft_sample_method", "probabilistic")
+    w.field_str("rejection_sample_method", "block")
+    w.field_bool("enable_adaptive_verification", setting_or(env, "ADAPTIVE", "1") != "0")
+    if setting(env, "SPEC_SCHEDULE") is .Some(schedule) {
+        w.field_raw("num_speculative_tokens_per_batch_size", schedule) catch {
+            _ => fail Stop { message: "SPEC_SCHEDULE is not valid JSON: $schedule", code: 2 },
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Scheduler budget and CUDA graph coverage for one engine with `seqs` sequences. Graphs must
+/// cover the largest decode step, which is `tokens_per_seq` tokens for each sequence.
+priv fn push_sizing(mut argv: Vec<str>, env: std.sys.EnvMap, seqs: u64, tokens_per_seq: u64) {
+    let graph_batch = std.num.min(seqs * tokens_per_seq, MAX_GRAPH_BATCH)
+    push_all(mut argv, [
+        "--max-model-len", setting_or(env, "MAX_MODEL_LEN", "131072"),
+        "--max-num-seqs", "$seqs",
+        "--max-num-batched-tokens", setting_or(env, "MAX_BATCHED", "8192"),
+        "--max-cudagraph-capture-size", "$graph_batch",
+        "--gpu-memory-utilization", setting_or(env, "GPU_UTIL", "0.92"),
+    ])
+}
+
+/// The `vllm serve` command for `profile`.
+pub fn vllm_command(profile: str, env: std.sys.EnvMap) -> Vec<str> fails { Stop } {
+    let argv: Vec<str> = [
+        "vllm", "serve", setting_or(env, "MODEL_PATH", DEFAULT_MODEL),
+        "--served-model-name", setting_or(env, "SERVED_NAME", DEFAULT_SERVED_NAME),
+        "--port", setting_or(env, "PORT", "8000"),
+        "--tokenizer-mode", "deepseek_v41",
+        "--reasoning-parser", "deepseek_v41",
+        "--tool-call-parser", "deepseek_v41", "--enable-auto-tool-choice",
+        "--safetensors-load-strategy", "prefetch",
+        "--enable-prefix-caching",
+        "--disable-uvicorn-access-log",
+    ]
+    if setting_or(env, "REQUEST_DETAILS", "1") != "0" {
+        push_all(mut argv, ["--enable-prompt-tokens-details", "--enable-per-request-metrics"])
+    }
+    if setting_or(env, "FORCE_USAGE", "0") == "1" { argv.push("--enable-force-include-usage") }
+    if setting_or(env, "TEXT_ONLY", "0") == "1" {
+        argv.push("--language-model-only")
+    } else {
+        // Keep multimodal; run the small ViT data-parallel instead of TP-sharded.
+        push_all(mut argv, ["--mm-encoder-tp-mode", "data"])
+    }
+
+    if profile == "baseline" || profile == "baseline-spec" {
+        push_all(mut argv, ["--tensor-parallel-size", "4", "--engram-config", RECIPE_ENGRAM])
+        if profile == "baseline-spec" { push_all(mut argv, ["--speculative-config", RECIPE_SPEC]) }
+        if setting(env, "MAX_MODEL_LEN") is .Some(len) { push_all(mut argv, ["--max-model-len", len.clone()]) }
+    } else {
+        let .Some(tuned) = tuned_profile(profile) else {
+            fail Stop { message: "unknown vllm profile: $profile", code: 2 }
+        }
+        let node_seqs = number_or(env, "NODE_SEQS", 1024)?
+        let drafts = number_or(env, "SPEC_K", 5)?
+        let engram = setting_or(env, "ENGRAM_CFG", RECIPE_ENGRAM)
+        let seqs: u64 = match tuned.layout {
+            .Tp4 => {
+                push_all(mut argv, ["--tensor-parallel-size", "4", "--engram-config", engram])
+                node_seqs
+            },
+            .Dep4 => {
+                push_all(mut argv, ["--tensor-parallel-size", "1", "--data-parallel-size", "4", "--enable-expert-parallel", "--engram-config", engram])
+                if setting_or(env, "EPLB", "0") == "1" { argv.push("--enable-eplb") }
+                node_seqs / 4
+            },
+        }
+        push_sizing(mut argv, env, seqs, if tuned.spec { drafts + 1 } else { 1 })
+        if tuned.spec { push_all(mut argv, ["--speculative-config", spec_config(env, drafts)?]) }
+        if tuned.mega { push_all(mut argv, ["--kernel-config", if tuned.fp8 { KERNELS_MEGA_FP8 } else { KERNELS_MEGA }]) }
+    }
+    if setting_or(env, "INDEXER_BF16", "0") == "1" {
+        push_all(mut argv, ["--attention-config", r#"{"indexer_logits_dtype":"bfloat16"}"#])
+    }
+    if setting(env, "EXTRA_ARGS") is .Some(extra) { push_all(mut argv, shell_split(extra)?) }
+    argv
+}
+
+/// The `sglang.launch_server` command for `profile`.
+pub fn sglang_command(profile: str, env: std.sys.EnvMap) -> Vec<str> fails { Stop } {
+    let argv: Vec<str> = [
+        "python3", "-m", "sglang.launch_server",
+        "--model-path", setting_or(env, "MODEL_PATH", DEFAULT_MODEL),
+        "--served-model-name", setting_or(env, "SERVED_NAME", DEFAULT_SERVED_NAME),
+        "--port", setting_or(env, "PORT", "8000"), "--host", "0.0.0.0",
+        "--trust-remote-code",
+        "--attention-backend", "dsv4",
+        "--reasoning-parser", "auto", "--tool-call-parser", "auto",
+        "--engram-config", r#"{"placement":"cpu"}"#,
+        "--watchdog-timeout", "3600",
+        "--enable-metrics",
+    ]
+    if setting_or(env, "REQUEST_DETAILS", "1") != "0" { argv.push("--enable-cache-report") }
+    let dspark: Vec<str> = [
+        "--speculative-algorithm", "DSPARK",
+        "--speculative-dspark-block-size", setting_or(env, "DSPARK_BLOCK", "5"),
+    ]
+    if profile == "baseline" {
+        // inferencex-e2e/.../dsv41flash/sglang/h200-fp4-mtp/agentic.yaml (TP4), with the Engram
+        // host-table env vars replaced by --engram-config (current main rejects the env vars).
+        push_all(mut argv, [
+            "--tp-size", "4", "--ep-size", "1",
+            "--moe-runner-backend", "marlin",
+            "--mem-fraction-static", "0.70", "--chunked-prefill-size", "4096",
+            "--prefill-decode-interval", "16",
+            "--enable-decoder-swa-bounded-replay", "--swa-prefix-tails", "1024",
+        ])
+        push_all(mut argv, dspark)
+        // Recipe rule: admission <= decode graph batch (64).
+        push_all(mut argv, ["--cuda-graph-max-bs-decode", "64", "--max-running-requests", "64"])
+    } else if profile == "dpa4" || profile == "dpa4-nospec" || profile == "dpa4-hicache" {
+        // SGLang 1.0: attention DP inside the TP group is --attn-dp-size; --dp-size now means
+        // whole-model replicas (4 x TP4 = 16 GPUs) and --enable-dp-attention is a removed flag.
+        push_all(mut argv, [
+            "--tp-size", "4", "--attn-dp-size", "4", "--ep-size", "4",
+            "--moe-runner-backend", "flashinfer_mxfp4",
+            "--flashinfer-mxfp4-moe-precision", setting_or(env, "MOE_PRECISION", "fp8"),
+            "--enable-dp-lm-head",
+            "--enable-decoder-swa-bounded-replay",
+            "--context-length", setting_or(env, "CONTEXT_LEN", "131072"),
+            "--mem-fraction-static", setting_or(env, "MEM_FRAC", "0.85"),
+            "--chunked-prefill-size", setting_or(env, "CHUNK", "8192"),
+            "--max-running-requests", "${number_or(env, "MAX_RUNNING", 256)? * 4}",
+            "--cuda-graph-max-bs-decode", setting_or(env, "GRAPH_BS", "256"),
+            "--swa-prefix-tails", "4096",
+        ])
+        if profile != "dpa4-nospec" { push_all(mut argv, dspark) }
+        if profile == "dpa4-hicache" {
+            push_all(mut argv, [
+                "--enable-hierarchical-cache", "--hicache-ratio", "2", "--hicache-io-backend", "direct",
+                "--hicache-mem-layout", "page_first_direct", "--hicache-write-policy", "write_back",
+            ])
+        }
+    } else {
+        fail Stop { message: "unknown sglang profile: $profile", code: 2 }
+    }
+    if setting(env, "EXTRA_ARGS") is .Some(extra) { push_all(mut argv, shell_split(extra)?) }
+    argv
+}
+
+/// `env` with the defaults the engine itself reads.
+pub fn server_env(engine: Engine, move env: std.sys.EnvMap) -> std.sys.EnvMap fails { Stop } {
+    let home = setting_or(env, "HOME", "/root")
+    let out = with_default(move env, "CUDA_VISIBLE_DEVICES", "0,1,2,3")?
+    match engine {
+        .Vllm => {
+            out = with_default(move out, "VLLM_ENGINE_READY_TIMEOUT_S", "7200")?
+            out = with_default(move out, "VLLM_USE_RUST_FRONTEND", "1")?
+            out = with_default(move out, "PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")?
+            // Keep the DeepGEMM / FlashInfer / Triton JIT caches between restarts: compiles take minutes.
+            out = with_default(move out, "DG_JIT_CACHE_DIR", "$home/.cache/deep_gemm")?
+            with_default(move out, "VLLM_CACHE_ROOT", "$home/.cache/vllm")?
+        },
+        .Sglang => {
+            out = with_setting(move out, "PYTHONUNBUFFERED", "1")?
+            with_default(move out, "SGLANG_TIMEOUT_KEEP_ALIVE", "900")?
+        },
+    }
+}
+
+/// The settings worth keeping beside a benchmark result, one `NAME=value` line each, sorted.
+priv fn recorded_settings(env: std.sys.EnvMap) -> str {
+    let lines: Vec<str> = []
+    for e in env.entries_bytes() {
+        let line = std.text.from_utf8_lossy(e.key.view_of())
+        for prefix in ["VLLM_", "H200OPT_", "CUDA_VISIBLE", "PYTORCH_CUDA", "DG_", "NODE_SEQS", "SPEC_", "EPLB"] {
+            if line.starts_with(prefix) {
+                line.push("=")
+                line.push(std.text.from_utf8_lossy(e.value.view_of()))
+                line.push("\n")
+                lines.push(line.clone())
+                break
+            }
+        }
+    }
+    lines.sort_by { a, b => a.cmp(b) }
+    let out = ""
+    for l in lines { out.push(l) }
+    out
+}
+
+/// Starts `profile` in place of this process, or prints its command when `dry_run`.
+pub fn launch(engine: Engine, profile: str, dry_run: bool, move env: std.sys.EnvMap) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio } fails { Stop }
+{
+    let root = find_root(env)?
+    let argv: Vec<str> = match engine {
+        .Vllm => vllm_command(profile, env)?,
+        .Sglang => sglang_command(profile, env)?,
+    }
+    let line = shell_line(argv)
+    if dry_run {
+        say_line(line)
+        return 0
+    }
+    let env = server_env(engine, move env)?
+    let record = ""
+    match engine {
+        .Vllm => {
+            record.push("profile=$profile\n")
+            let version = output_of(["python3", "-c", "import vllm; print(vllm.__version__)"])
+            if version is .Some(v) { record.push("vllm ${v.trim()}\n") }
+            record.push(recorded_settings(env))
+        },
+        .Sglang => record.push("profile=sglang-$profile\n"),
+    }
+    record.push("$line\n")
+    make_dir("$root/results")?
+    write_text("$root/results/.last_server_cmd", record)?
+
+    let .Some(program) = std.sys.which(argv[0], .AllowScripts) else {
+        fail Stop { message: "${argv[0]} is not on PATH; run this inside the ${engine.name()} image or environment", code: 127 }
+    }
+    std.sys.exec_replace(program, argv, env) catch {
+        std.os.Errno { code } => fail Stop.io("starting $program", std.sys.io_of(code, program)),
+    }
+    0
+}

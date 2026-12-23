@@ -1,0 +1,174 @@
+/// A small HTTP client for one server: many requests at once from a single thread.
+namespace h200
+
+pub struct Call {
+    /// `GET` or `POST`.
+    method: str,
+    path: str,
+    /// Sent as JSON for a `POST`.
+    body: str = "",
+}
+
+pub struct Reply {
+    status: u16,
+    body: str,
+    /// Why there is no usable answer: a connection problem, or a status of 400 or above.
+    error: Option<str> = .None,
+}
+
+priv fn Reply.failed(why: str) -> Reply { Reply { status: 0, body: "", error: .Some(why.clone()) } }
+
+/// The largest response kept.
+priv const MAX_REPLY_BYTES: u64 = 1_073_741_824
+
+/// One connection slot and the call it is working on.
+priv struct Lane {
+    call: u64 = 0,
+    conn: Conn = Conn {},
+    connecting: bool = true,
+    status: u16 = 0,
+    body: Option<Body> = .None,
+    content: std.bytes.Bytes = std.bytes.Bytes.new(),
+    deadline_ns: u64 = 0,
+}
+
+priv enum Progress { Waiting, Finished(Reply) }
+
+/// Moves one lane as far as its socket allows.
+priv fn Lane.advance(mut l: Lane, fd: std.os.Fd) -> Progress needs { std.sys.Net } {
+    if l.connecting {
+        if (try std.sys.Net.connect_finish(fd)) is .Err(e) { return .Finished(Reply.failed("cannot connect: $e")) }
+        l.connecting = false
+    }
+    // A failed send may still have an early answer behind it, so only the read decides.
+    let _ = l.conn.flush(fd)
+    loop {
+        let step = l.conn.fill(fd)
+        if step is .Blocked { return .Waiting }
+        if step is .Failed(why) { return .Finished(Reply.failed(why)) }
+        while l.body is .None {
+            let .Some(end) = head_length(l.conn.rx.view_of()) else { break }
+            let head = http.parse_reply_head_span(l.conn.rx.view_of(), false) catch {
+                _ => return .Finished(Reply.failed("malformed response")),
+            }
+            l.conn.rx.consume(end)
+            if head.status < 200 { continue }
+            l.status = head.status
+            l.body = .Some(Body.of(head.framing))
+        }
+        let closed = step is .Eof
+        if l.body is .Some(framing) {
+            let b = framing
+            let n = b.take(l.conn.rx.view_of(), mut l.content, MAX_REPLY_BYTES) catch {
+                _ => return .Finished(Reply.failed("malformed response body")),
+            }
+            l.conn.rx.consume(n)
+            let done = b is .Complete || (closed && b is .UntilClose)
+            l.body = .Some(b)
+            if done {
+                let text = std.text.from_utf8_lossy(l.content.view_of())
+                let error: Option<str> = if l.status >= 400 { .Some("HTTP ${l.status}: ${first_chars(text, 300)}") } else { .None }
+                return .Finished(Reply { status: l.status, body: text, error })
+            }
+        } else if l.conn.rx.len() > MAX_HEAD_BYTES {
+            return .Finished(Reply.failed("response head is too large"))
+        }
+        if closed { return .Finished(Reply.failed("the server closed the connection early")) }
+    }
+}
+
+priv fn Lane.start(origin: Origin, call: Call, index: u64, deadline_ns: u64) -> Lane {
+    let l = Lane { call: index, deadline_ns }
+    l.conn.tx.push_str("${call.method} ${origin.prefix}${call.path} HTTP/1.1\r\nHost: ${origin.authority}\r\nConnection: close\r\nAccept: */*\r\n")
+    if call.method == "POST" { l.conn.tx.push_str("Content-Type: application/json\r\nContent-Length: ${call.body.len()}\r\n") }
+    l.conn.tx.push_str("\r\n")
+    l.conn.tx.push_str(call.body)
+    l
+}
+
+/// Makes every call, at most `width` at a time, and returns the replies in the same order. Each call
+/// has `timeout_ns` from its own start.
+pub fn fetch_all(origin: Origin, calls: Vec<Call>, width: u64, timeout_ns: u64) -> Vec<Reply>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop }
+{
+    let replies: Vec<Reply> = [Reply.failed("not sent") for _ in calls]
+    let poller = std.sys.Poll.open() catch { e => fail Stop.io("opening a poller", e) }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let fds = Vec.new_linear<Option<std.os.Fd>>()
+    defer Vec.drain_with<Option<std.os.Fd>>(move fds) { move held => if move held is .Some(fd) { std.sys.Net.close_quiet(move fd) } }
+    let lanes: Vec<Lane> = []
+    for _ in 0..std.num.min(std.num.max(width, 1), calls.len()) { fds.push_linear(.None); lanes.push(Lane {}) }
+    let events: Vec<std.sys.PollEvent> = []
+    let next: u64 = 0
+    let open: u64 = 0
+    while next < calls.len() || open > 0 {
+        let now = std.sys.Clock.now()
+        for i in 0..lanes.len() {
+            if fds[i] is .None && next < calls.len() {
+                let index = next
+                next += 1
+                lanes[i] = Lane.start(origin, calls[index], index, now + timeout_ns)
+                match (try std.sys.Net.connect_start(origin.addr)) {
+                    .Err(e) => { replies[index] = Reply.failed("cannot connect: $e") },
+                    .Ok(started) => {
+                        let fd: std.os.Fd = match move started { .Connected { fd } => move fd, .InProgress { fd } => move fd }
+                        let ready = try {
+                            std.sys.Net.set_nonblocking(fd, true)?
+                            std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: i }, std.sys.Interest.of(.Readable).with(.Writable))?
+                        }
+                        store_fd(mut fds[i], move fd)
+                        open += 1
+                        if ready is .Err(e) {
+                            replies[index] = Reply.failed("cannot watch the connection: $e")
+                            close_fd(mut fds[i], mut poller)
+                            open -= 1
+                        }
+                    },
+                }
+            }
+        }
+        if open == 0 { continue }
+        std.sys.Poll.wait(mut poller, mut events, .Some(100_000_000)) catch { e => fail Stop.io("waiting for responses", e) }
+        for k in 0..events.len() {
+            let i = events[k].token.raw
+            let done = false
+            if fds[i] is .Some(fd) {
+                let progress = lanes[i].advance(fd)
+                if move progress is .Finished(reply) { replies[lanes[i].call] = reply; done = true }
+                // Once the request is out, writable events would only spin.
+                if !done && lanes[i].conn.pending() == 0 {
+                    let _ = try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))
+                }
+            }
+            if done { close_fd(mut fds[i], mut poller); open -= 1 }
+        }
+        let after = std.sys.Clock.now()
+        for i in 0..lanes.len() {
+            if !(fds[i] is .None) && after > lanes[i].deadline_ns {
+                replies[lanes[i].call] = Reply.failed("timed out")
+                close_fd(mut fds[i], mut poller)
+                open -= 1
+            }
+        }
+    }
+    replies
+}
+
+/// Makes one call.
+pub fn fetch(origin: Origin, call: Call, timeout_ns: u64) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    let replies = fetch_all(origin, [call.clone()], 1, timeout_ns)?
+    replies[0].clone()
+}
+
+pub const SECOND_NS: u64 = 1_000_000_000
+
+/// The name of the first model `origin` serves.
+pub fn first_model(origin: Origin) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    let reply = fetch(origin, Call { method: "GET", path: "/v1/models" }, 30 * SECOND_NS)?
+    if reply.error is .Some(why) { fail Stop { message: "GET /v1/models: $why" } }
+    let doc = std.json.Doc.parse(reply.body) catch { _ => fail Stop { message: "GET /v1/models: not JSON" } }
+    if doc.root().get("data") is .Some(data) {
+        if data.at(0) is .Some(model) { if model.get("id") is .Some(id) { if id.as_str() is .Some(name) { return name } } }
+    }
+    fail Stop { message: "the server lists no models" }
+}

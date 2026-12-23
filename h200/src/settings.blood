@@ -1,0 +1,166 @@
+/// Settings read from the environment, the repository root, and shell-style words.
+///
+/// Every command takes its settings as one `EnvMap` instead of reading the process environment
+/// itself, so the ladder can hand a run its own overrides and tests can pass a literal map.
+namespace h200
+
+/// Why a command could not go on. `main` prints `message` on stderr and exits with `code`.
+pub struct Stop {
+    message: str,
+    code: u8 = 1,
+}
+
+/// `e` as a `Stop` that says what was being done.
+pub fn Stop.io(doing: str, e: std.sys.IoError) -> Stop { Stop { message: "$doing: $e" } }
+
+/// This process's environment.
+pub fn current_env() -> std.sys.EnvMap needs { std.sys.Env } {
+    std.sys.EnvMap.from_entries_in(std.sys.EnvCase.host(), std.sys.Env.vars_bytes()) ?? std.sys.EnvMap.empty()
+}
+
+/// The value of `name`, or `.None` when it is unset or empty (the shell's `${name:-}`).
+pub fn setting(env: std.sys.EnvMap, name: str) -> Option<str> {
+    if env.get(name) is .Some(v) && v.len() > 0 { .Some(v.clone()) } else { .None }
+}
+
+/// The value of `name`, or `fallback` when it is unset or empty (the shell's `${name:-fallback}`).
+pub fn setting_or(env: std.sys.EnvMap, name: str, fallback: str) -> str {
+    setting(env, name) ?? fallback.clone()
+}
+
+/// The whole number in `name`, or `fallback` when it is unset or empty.
+pub fn number_or(env: std.sys.EnvMap, name: str, fallback: u64) -> u64 fails { Stop } {
+    let .Some(text) = setting(env, name) else { return fallback }
+    std.text.parse_u64(text.trim()) catch {
+        _ => fail Stop { message: "$name must be a whole number, got '$text'", code: 2 },
+    }
+}
+
+/// `env` with `name` set to `value`.
+pub fn with_setting(move env: std.sys.EnvMap, name: str, value: str) -> std.sys.EnvMap fails { Stop } {
+    env.set(name, value) catch {
+        std.Malformed { .. } => fail Stop { message: "cannot set the environment variable '$name'", code: 2 },
+    }
+}
+
+/// `env` with `name` set to `value` only when it is unset or empty.
+pub fn with_default(move env: std.sys.EnvMap, name: str, value: str) -> std.sys.EnvMap fails { Stop } {
+    if setting(env, name) is .Some(_) { env } else { with_setting(move env, name, value)? }
+}
+
+/// The file that marks the repository root, on a checkout and in the serving images alike.
+priv const ROOT_MARKER: str = "h200opt/pyproject.toml"
+
+priv fn root_above(start: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = start.clone()
+    loop {
+        if std.sys.Fs.exists(std.path.join(dir, ROOT_MARKER)) ?? false { return .Some(dir) }
+        let up = std.path.parent(dir) ?? ""
+        if up == dir || up.len() == 0 { return .None }
+        dir = up
+    }
+}
+
+/// The repository root: `H200_ROOT`, else the first directory above this binary, then above the
+/// working directory, that holds `h200opt/pyproject.toml`.
+pub fn find_root(env: std.sys.EnvMap) -> str needs { std.sys.Fs, std.sys.Process } fails { Stop } {
+    if setting(env, "H200_ROOT") is .Some(root) { return root.clone() }
+    if (try std.sys.Process.self_path()).ok() is .Some(exe) {
+        if root_above(exe) is .Some(root) { return root.clone() }
+    }
+    if (try std.sys.Fs.resolve(".")).ok() is .Some(cwd) {
+        if root_above(cwd) is .Some(root) { return root.clone() }
+    }
+    fail Stop { message: "cannot find the repository root; run inside the checkout or set H200_ROOT", code: 2 }
+}
+
+pub fn make_dir(path: str) needs { std.sys.Fs } fails { Stop } {
+    std.sys.Fs.make_dir_all(path) catch { e => fail Stop.io("creating $path", e) }
+}
+
+pub fn write_text(path: str, text: str) needs { std.sys.Fs } fails { Stop } {
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(text)
+    std.sys.Fs.write(path, bytes) catch { e => fail Stop.io("writing $path", e) }
+}
+
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { Stop } {
+    std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail Stop { message: "$path is not UTF-8 text" },
+        e => fail Stop.io("reading $path", e),
+    }
+}
+
+/// Writes `text` to stdout. A closed pipe is not an error: the reader has seen enough.
+pub fn say(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out_or_broken_pipe(text)
+}
+
+pub fn say_line(text: str) needs { std.sys.Stdio } { say("$text\n") }
+
+// Shell words
+
+priv fn is_plain(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        || c == '-' || c == '_' || c == '.' || c == '/' || c == ':' || c == '=' || c == ',' || c == '+' || c == '@' || c == '%'
+}
+
+/// `word` quoted so a POSIX shell reads it back unchanged.
+pub fn shell_quote(word: str) -> str {
+    let plain = word.len() > 0
+    for i in 0..word.len() {
+        if !is_plain(word.byte(i)) { plain = false }
+    }
+    if plain { return word.clone() }
+    "'${word.replace("'", "'\\''")}'"
+}
+
+/// `argv` as one shell command line.
+pub fn shell_line(argv: Vec<str>) -> str {
+    let out = ""
+    for i in 0..argv.len() {
+        if i > 0 { out.push(" ") }
+        out.push(shell_quote(argv[i]))
+    }
+    out
+}
+
+/// Splits `text` into words the way a shell does: blanks separate, single quotes are literal, and
+/// double quotes and backslashes escape. Nothing is expanded, so `$HOME` and `$(cmd)` stay text.
+pub fn shell_split(text: str) -> Vec<str> fails { Stop } {
+    let words: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let started = false
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' {
+            if started { words.push(std.text.from_utf8_lossy(word.view_of())); word.clear(); started = false }
+            i += 1
+        } else if c == '\'' {
+            started = true
+            i += 1
+            while i < n && text.byte(i) != '\'' { word.push_byte(text.byte(i)); i += 1 }
+            if i == n { fail Stop { message: "unclosed ' in: $text", code: 2 } }
+            i += 1
+        } else if c == '"' {
+            started = true
+            i += 1
+            while i < n && text.byte(i) != '"' {
+                if text.byte(i) == '\\' && i + 1 < n && (text.byte(i + 1) == '"' || text.byte(i + 1) == '\\' || text.byte(i + 1) == '$' || text.byte(i + 1) == '`') { i += 1 }
+                word.push_byte(text.byte(i))
+                i += 1
+            }
+            if i == n { fail Stop { message: "unclosed \" in: $text", code: 2 } }
+            i += 1
+        } else {
+            started = true
+            if c == '\\' && i + 1 < n { i += 1 }
+            word.push_byte(text.byte(i))
+            i += 1
+        }
+    }
+    if started { words.push(std.text.from_utf8_lossy(word.view_of())) }
+    words
+}

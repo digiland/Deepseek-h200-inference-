@@ -1,0 +1,324 @@
+/// `h200 summarize`: tables from a sweep directory, or a comparison of two.
+///
+/// Reads `<scenario>_c<conc>[_r<k>].json` (`vllm bench serve`) and `<...>.multiturn.json` (vLLM's
+/// multi-turn benchmark). Repeats are averaged and their spread is shown. Server counters come from
+/// the `<name>.before.prom` / `<name>.after.prom` scrapes around each run, so the prefix-cache hit
+/// rate and DSpark acceptance belong to that run only.
+namespace h200
+
+/// The scenario, concurrency and kind of result file `name` holds.
+priv struct ResultName {
+    scenario: str,
+    concurrency: u64,
+    multiturn: bool,
+    /// `name` without its `.json` or `.multiturn.json`.
+    stem: str,
+}
+
+priv fn all_digits(s: str) -> bool {
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    s.len() > 0
+}
+
+/// Reads `<scenario>_c<digits>[_r<digits>][.multiturn].json`, or `.None` for any other file.
+priv fn ResultName.parse(name: str) -> Option<ResultName> {
+    if !name.ends_with(".json") { return .None }
+    let stem = name[0..name.len() - 5].clone()
+    let multiturn = stem.ends_with(".multiturn")
+    if multiturn { stem = stem[0..stem.len() - 10].clone() }
+    let parts = stem.split("_")
+    if parts.len() < 2 || parts.len() > 3 || parts[0].len() == 0 { return .None }
+    for i in 0..parts[0].len() { if !std.text.is_ascii_lower(parts[0].byte(i)) { return .None } }
+    if !parts[1].starts_with("c") || !all_digits(parts[1][1..]) { return .None }
+    if parts.len() == 3 && !(parts[2].starts_with("r") && all_digits(parts[2][1..])) { return .None }
+    .Some(ResultName {
+        scenario: parts[0].clone(),
+        concurrency: std.text.parse_u64(parts[1][1..]) ?? return .None,
+        multiturn,
+        stem,
+    })
+}
+
+/// One run's numbers. A metric the file does not have is `.None` and prints as `-`.
+@derive(Copy)
+pub struct Metrics {
+    output_tps: f64,
+    total_tps: Option<f64> = .None,
+    median_ttft_ms: Option<f64> = .None,
+    p99_ttft_ms: Option<f64> = .None,
+    median_tpot_ms: Option<f64> = .None,
+    p99_tpot_ms: Option<f64> = .None,
+    hit_rate: Option<f64> = .None,
+    accept_len: Option<f64> = .None,
+}
+
+/// All runs of one scenario at one concurrency.
+pub struct Row {
+    scenario: str,
+    concurrency: u64,
+    runs: Vec<Metrics>,
+}
+
+priv fn mean(xs: Vec<f64>) -> f64 {
+    let sum: f64 = 0.0
+    for x in xs { sum += x }
+    sum / xs.len().to_f64()
+}
+
+/// The mean of `pick` over the runs that have it.
+priv fn Row.mean_of(r: Row, pick: Metrics -> Option<f64>) -> Option<f64> {
+    let have: Vec<f64> = []
+    for m in r.runs { if pick(m) is .Some(x) { have.push(x) } }
+    if have.len() == 0 { .None } else { .Some(mean(have)) }
+}
+
+priv fn Row.output_tps(r: Row) -> f64 { mean([m.output_tps for m in r.runs]) }
+
+/// Highest minus lowest throughput over the mean, or `.None` for a single run.
+priv fn Row.spread(r: Row) -> Option<f64> {
+    if r.runs.len() < 2 { return .None }
+    let low = r.runs[0].output_tps
+    let high = low
+    for m in r.runs { low = low.min(m.output_tps); high = high.max(m.output_tps) }
+    .Some((high - low) / r.output_tps())
+}
+
+/// Sums each metric in a Prometheus text page over its labels.
+priv fn parse_prom(text: str) -> Map<str, f64> {
+    let totals: Map<str, f64> = Map.new()
+    for line in text.lines() {
+        if line.starts_with("#") { continue }
+        let .Some(gap) = (try line.rfind(" ")).ok() else { continue }
+        let value: f64 = std.num.parse_f64(line[gap + 1..]) ?? continue
+        let labels = (try line.find("{")).ok() ?? gap
+        let name = line[0..std.num.min(labels, gap)].clone()
+        if name.ends_with("_created") { continue }
+        let so_far: f64 = if totals.get_view(name) is .Some(v) { v.to_owned() } else { 0.0 }
+        totals.insert(name, so_far + value)
+    }
+    totals
+}
+
+/// `name` from `page`, with or without the `_total` that newer exporters add.
+priv fn counter(page: Map<str, f64>, name: str) -> Option<f64> {
+    if page.get_view("${name}_total") is .Some(v) { return .Some(v.to_owned()) }
+    if page.get_view(name) is .Some(v) { .Some(v.to_owned()) } else { .None }
+}
+
+/// How much `name` grew between the scrapes.
+priv fn growth(before: Map<str, f64>, after: Map<str, f64>, name: str) -> Option<f64> {
+    if counter(after, name) is .Some(end) { .Some(end - (counter(before, name) ?? 0.0)) } else { .None }
+}
+
+priv fn ratio(top: Option<f64>, bottom: Option<f64>) -> Option<f64> {
+    if top is .Some(a) { if bottom is .Some(b) && b != 0.0 { return .Some(a / b) } }
+    .None
+}
+
+/// Fills in the cache hit rate and accepted length. SGLang reports both as gauges, read from `after`.
+priv fn Metrics.add_counters(mut m: Metrics, before: Map<str, f64>, after: Map<str, f64>) {
+    m.hit_rate = ratio(growth(before, after, "vllm:prefix_cache_hits"), growth(before, after, "vllm:prefix_cache_queries"))
+    if m.hit_rate is .None && after.get_view("sglang:cache_hit_rate") is .Some(v) { m.hit_rate = .Some(v.to_owned()) }
+    let accepted = ratio(growth(before, after, "vllm:spec_decode_num_accepted_tokens"), growth(before, after, "vllm:spec_decode_num_drafts"))
+    m.accept_len = if accepted is .Some(a) { .Some(1.0 + a) } else { .None }
+    if m.accept_len is .None && after.get_view("sglang:spec_accept_length") is .Some(v) { m.accept_len = .Some(v.to_owned()) }
+}
+
+priv fn number(v: std.json.Value, key: str) -> Option<f64> {
+    if v.get_view(key) is .Some(x) { x.as_f64() } else { .None }
+}
+
+/// The metrics of a `vllm bench serve` result.
+priv fn serve_metrics(v: std.json.Value) -> Option<Metrics> {
+    let .Some(output_tps) = number(v, "output_throughput") else { return .None }
+    .Some(Metrics {
+        output_tps,
+        total_tps: number(v, "total_token_throughput"),
+        median_ttft_ms: number(v, "median_ttft_ms"),
+        p99_ttft_ms: number(v, "p99_ttft_ms"),
+        median_tpot_ms: number(v, "median_tpot_ms"),
+        p99_tpot_ms: number(v, "p99_tpot_ms"),
+    })
+}
+
+priv fn by_size(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn median(sorted: Vec<f64>) -> f64 {
+    let n = sorted.len()
+    if n % 2 == 1 { sorted[n / 2] } else { (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0 }
+}
+
+priv fn p99(sorted: Vec<f64>) -> f64 { sorted[(0.99 * (sorted.len() - 1).to_f64()).to_u64()] }
+
+/// One finished turn in a multi-turn result, which is a list of these.
+@derive(std.Json)
+priv struct Turn {
+    start_time_ms: f64,
+    latency_ms: f64,
+    ttft_ms: f64,
+    tpot_ms: f64,
+    input_num_tokens: f64,
+    output_num_tokens: f64,
+}
+
+/// The metrics of a multi-turn result, computed from its turns.
+priv fn turn_metrics(turns: Vec<Turn>) -> Option<Metrics> {
+    if turns.len() == 0 { return .None }
+    let start = turns[0].start_time_ms
+    let end = start
+    let tokens_in: f64 = 0.0
+    let tokens_out: f64 = 0.0
+    for t in turns {
+        start = start.min(t.start_time_ms)
+        end = end.max(t.start_time_ms + t.latency_ms)
+        tokens_in += t.input_num_tokens
+        tokens_out += t.output_num_tokens
+    }
+    let seconds = ((end - start) / 1000.0).max(0.000000001)
+    let ttft = [t.ttft_ms for t in turns]
+    let tpot = [t.tpot_ms for t in turns]
+    ttft.sort_by { a, b => by_size(a, b) }
+    tpot.sort_by { a, b => by_size(a, b) }
+    .Some(Metrics {
+        output_tps: tokens_out / seconds,
+        total_tps: .Some((tokens_out + tokens_in) / seconds),
+        median_ttft_ms: .Some(median(ttft)),
+        p99_ttft_ms: .Some(p99(ttft)),
+        median_tpot_ms: .Some(median(tpot)),
+        p99_tpot_ms: .Some(p99(tpot)),
+    })
+}
+
+priv fn load_prom(path: str) -> Map<str, f64> needs { std.sys.Fs } {
+    parse_prom((try read_text(path)).ok() ?? "")
+}
+
+/// Every result in `dir`, by scenario and then concurrency. Unreadable results are left out.
+pub fn load_results(dir: str) -> Vec<Row> needs { std.sys.Fs } fails { Stop } {
+    let names: Vec<str> = [e.name.clone() for e in std.sys.Fs.list(dir) catch { e => fail Stop.io("reading $dir", e) }]
+    names.sort_by { a, b => a.cmp(b) }
+    let rows: Vec<Row> = []
+    for name in names {
+        let .Some(file) = ResultName.parse(name) else { continue }
+        let text = read_text(std.path.join(dir, name)) ?? continue
+        let parsed: Option<Metrics> = if file.multiturn {
+            turn_metrics(std.json.decode<Vec<Turn>>(text) ?? [])
+        } else {
+            serve_metrics(std.json.Value.parse(text) ?? continue)
+        }
+        let .Some(metrics) = parsed else { continue }
+        if metrics.output_tps == 0.0 { continue }
+        let m = metrics
+        m.add_counters(load_prom(std.path.join(dir, "${file.stem}.before.prom")), load_prom(std.path.join(dir, "${file.stem}.after.prom")))
+        let known = rows.find_index { r => r.scenario == file.scenario && r.concurrency == file.concurrency }
+        if known is .Some(i) { rows[i].runs.push(m) } else {
+            rows.push(Row { scenario: file.scenario.clone(), concurrency: file.concurrency, runs: [m] })
+        }
+    }
+    rows.sort_by { a, b =>
+        let by_name = a.scenario.cmp(b.scenario)
+        if by_name is .Equal { a.concurrency.cmp(b.concurrency) } else { by_name }
+    }
+    rows
+}
+
+/// `x` with `decimals` places and commas between thousands.
+pub fn grouped(x: f64, decimals: u64) -> str {
+    let plain = std.text.fmt_f64_fixed_ties_even(x.abs(), decimals)
+    let whole = (try plain.find(".")).ok() ?? plain.len()
+    let out = if x < 0.0 { "-" } else { "" }
+    for i in 0..whole {
+        if i > 0 && (whole - i) % 3 == 0 { out.push(",") }
+        out.push(plain[i..i + 1])
+    }
+    out.push(plain[whole..])
+    out
+}
+
+priv fn cell(v: Option<f64>, decimals: u64) -> str {
+    if v is .Some(x) { grouped(x, decimals) } else { "-" }
+}
+
+priv fn table_line(cells: Vec<str>) -> str { "| ${std.text.join(cells, " | ")} |\n" }
+
+priv fn table_head(cells: Vec<str>) -> str { "${table_line(cells)}|${"---|".repeat(cells.len())}\n" }
+
+/// The table for one sweep. `gpus` sets the per-GPU column.
+pub fn single_table(label: str, rows: Vec<Row>, gpus: u64) -> str {
+    let out = "### $label\n\n"
+    out.push(table_head(["scenario", "conc", "out tok/s", "out tok/s/GPU", "total tok/s", "p50 TTFT ms", "p99 TTFT ms",
+        "p50 TPOT ms", "p99 TPOT ms", "accept len", "cache hit", "runs (spread)"]))
+    for r in rows {
+        let runs = "${r.runs.len()}"
+        if r.spread() is .Some(s) { runs.push(" (±${std.text.fmt_f64_fixed_ties_even(100.0 * s / 2.0, 1)}%)") }
+        let hit = r.mean_of({ m => m.hit_rate })
+        out.push(table_line([
+            r.scenario.clone(), "${r.concurrency}",
+            grouped(r.output_tps(), 1), grouped(r.output_tps() / gpus.to_f64(), 1),
+            cell(r.mean_of({ m => m.total_tps }), 1),
+            cell(r.mean_of({ m => m.median_ttft_ms }), 1), cell(r.mean_of({ m => m.p99_ttft_ms }), 1),
+            cell(r.mean_of({ m => m.median_tpot_ms }), 1), cell(r.mean_of({ m => m.p99_tpot_ms }), 1),
+            cell(r.mean_of({ m => m.accept_len }), 2),
+            if hit is .Some(h) { "${std.text.fmt_f64_fixed_ties_even(100.0 * h, 0)}%" } else { "-" },
+            runs,
+        ]))
+    }
+    out
+}
+
+/// The best throughput of `scenario` at any concurrency, or `0` when it was not run.
+priv fn peak(rows: Vec<Row>, scenario: str) -> f64 {
+    let best: f64 = 0.0
+    for r in rows { if r.scenario == scenario { best = best.max(r.output_tps()) } }
+    best
+}
+
+/// `now` against `base`: every point both have, then each scenario peak against peak.
+pub fn compare_table(base_label: str, base: Vec<Row>, new_label: str, now: Vec<Row>) -> str {
+    let out = "### $base_label -> $new_label\n\n"
+    out.push(table_head(["scenario", "conc", "base out tok/s", "new out tok/s", "speedup",
+        "base p50 TPOT", "new p50 TPOT", "base p50 TTFT", "new p50 TTFT"]))
+    for b in base {
+        for n in now {
+            if n.scenario != b.scenario || n.concurrency != b.concurrency { continue }
+            out.push(table_line([
+                b.scenario.clone(), "${b.concurrency}", grouped(b.output_tps(), 1), grouped(n.output_tps(), 1),
+                "${std.text.fmt_f64_fixed_ties_even(n.output_tps() / b.output_tps(), 2)}x",
+                cell(b.mean_of({ m => m.median_tpot_ms }), 1), cell(n.mean_of({ m => m.median_tpot_ms }), 1),
+                cell(b.mean_of({ m => m.median_ttft_ms }), 1), cell(n.mean_of({ m => m.median_ttft_ms }), 1),
+            ]))
+        }
+    }
+    out.push("\n**Peak output throughput per scenario (each side at its best concurrency):**\n\n")
+    let last = ""
+    for b in base {
+        if b.scenario == last { continue }
+        last = b.scenario.clone()
+        let from = peak(base, last)
+        let to = peak(now, last)
+        if from > 0.0 && to > 0.0 {
+            out.push("- $last: ${grouped(from, 0)} -> ${grouped(to, 0)} tok/s (${std.text.fmt_f64_fixed_ties_even(to / from, 2)}x)\n")
+        }
+    }
+    out
+}
+
+/// The last part of a directory path, which is its run's label.
+priv fn label_of(dir: str) -> str { std.path.file_name(std.path.normalize(dir)) ?? dir.clone() }
+
+/// Writes `<dir>/summary.md`, or `<other>/compare_vs_<dir>.md` when given two, and returns its text.
+pub fn summarize(dir: str, other: Option<str>, gpus: u64) -> str needs { std.sys.Fs } fails { Stop } {
+    if gpus == 0 { fail Stop { message: "NUM_GPUS must be at least 1", code: 2 } }
+    let rows = load_results(dir)?
+    if other is .Some(new_dir) {
+        let text = compare_table(label_of(dir), rows, label_of(new_dir), load_results(new_dir)?)
+        write_text(std.path.join(new_dir, "compare_vs_${label_of(dir)}.md"), text)?
+        text
+    } else {
+        let text = single_table(label_of(dir), rows, gpus)
+        write_text(std.path.join(dir, "summary.md"), text)?
+        text
+    }
+}

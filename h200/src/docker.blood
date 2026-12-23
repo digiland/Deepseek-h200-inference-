@@ -1,0 +1,89 @@
+/// `h200 docker`: builds and runs the serving containers.
+///
+/// Environment:
+///   MODEL_DIR     host path of the downloaded checkpoint (required for `up`)
+///   GPUS          "0,1,2,3" (default)
+///   CACHE_DIR     host dir for JIT/compile caches (default ~/.cache/dsv41-h200). Keep it:
+///                 DeepGEMM/FlashInfer/Triton compiles take many minutes the first time
+///   VLLM_IMAGE / SGLANG_IMAGE   base image override at build time
+///   PASS_ENV      space-separated extra variable names to forward (e.g. "H200OPT_MXFP8_EXCLUDE")
+namespace h200
+
+@derive(Copy, Eq, cli.Value)
+pub enum DockerAction { Build, Up, Logs, Down }
+
+pub fn container_name(engine: Engine) -> str { "dsv41-${engine.name()}" }
+pub fn image_name(engine: Engine) -> str { "h200/${engine.name()}:latest" }
+
+/// Launcher settings a container gets from the host.
+priv const FORWARDED: str = "PORT SERVED_NAME MAX_MODEL_LEN NODE_SEQS MAX_BATCHED GPU_UTIL SPEC_K SPEC_SCHEDULE ADAPTIVE ENGRAM_CFG EPLB TEXT_ONLY INDEXER_BF16 EXTRA_ARGS REQUEST_DETAILS FORCE_USAGE CONTEXT_LEN MAX_RUNNING MEM_FRAC CHUNK GRAPH_BS DSPARK_BLOCK MOE_PRECISION"
+
+pub fn has_image(engine: Engine) -> bool needs { std.sys.Process } {
+    output_of(["docker", "image", "inspect", image_name(engine)]) is .Some(_)
+}
+
+pub fn build_command(engine: Engine, root: str, env: std.sys.EnvMap) -> Vec<str> {
+    let argv: Vec<str> = ["docker", "build"]
+    for name in ["VLLM_IMAGE", "SGLANG_IMAGE"] {
+        if setting(env, name) is .Some(v) { push_all(mut argv, ["--build-arg", "$name=$v"]) }
+    }
+    push_all(mut argv, ["-f", "$root/docker/Dockerfile.${engine.name()}", "-t", image_name(engine), root.clone()])
+    argv
+}
+
+/// The `docker run` command that serves `profile`.
+///
+/// `--privileged`, `--ipc=host` and `--pid=host` are for CUDA IPC / NVLink multicast (MegaMoE
+/// symmetric memory, fused all-reduce) and the ~190 GiB of pinned Engram host tables (memlock
+/// unlimited). `--privileged` ignores `--gpus device=...`, so `CUDA_VISIBLE_DEVICES` picks the
+/// GPUs. With `--ipc=host` the container uses the host's /dev/shm (`--shm-size` is ignored). vLLM
+/// shares the Engram tables across DP ranks through host cuMem when it can and falls back to
+/// /dev/shm, which then needs ~190 GiB free: check `df -h /dev/shm` on the host.
+pub fn up_command(engine: Engine, profile: str, root: str, env: std.sys.EnvMap) -> Vec<str> fails { Stop } {
+    let .Some(model_dir) = setting(env, "MODEL_DIR") else {
+        fail Stop { message: "set MODEL_DIR to the local checkpoint directory", code: 2 }
+    }
+    let argv: Vec<str> = [
+        "docker", "run", "-d", "--name", container_name(engine), "--gpus", "all", "--privileged",
+        "--ipc=host", "--pid=host", "--network", "host",
+        "--ulimit", "memlock=-1", "--ulimit", "stack=67108864",
+        "-v", "$model_dir:/model:ro", "-v", "${cache_dir(env)}:/root/.cache", "-v", "$root/results:/opt/h200/results",
+        "-e", "MODEL_PATH=/model", "-e", "CUDA_VISIBLE_DEVICES=${setting_or(env, "GPUS", "0,1,2,3")}", "-e", "HF_HUB_OFFLINE=1",
+    ]
+    for name in std.text.split_whitespace("$FORWARDED ${setting_or(env, "PASS_ENV", "")}") {
+        if setting(env, name) is .Some(v) { push_all(mut argv, ["-e", "$name=$v"]) }
+    }
+    push_all(mut argv, [image_name(engine), profile.clone()])
+    argv
+}
+
+priv fn cache_dir(env: std.sys.EnvMap) -> str {
+    setting_or(env, "CACHE_DIR", "${setting_or(env, "HOME", "/root")}/.cache/dsv41-h200")
+}
+
+pub fn docker(action: DockerAction, engine: Engine, profile: Option<str>, env: std.sys.EnvMap) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop }
+{
+    let root = find_root(env)?
+    let name = container_name(engine)
+    match action {
+        .Build => {
+            if !(std.sys.Fs.exists("$root/bin/h200") ?? false) {
+                fail Stop { message: "$root/bin/h200 is missing; build it first (see README, Build)" }
+            }
+            run_shown(build_command(engine, root, env), "", env)?
+        },
+        .Up => {
+            let .Some(wanted) = profile else { fail Stop { message: "profile required, e.g. max / baseline / dpa4", code: 2 } }
+            let argv = up_command(engine, wanted, root, env)?
+            make_dir(cache_dir(env))?
+            make_dir("$root/results")?
+            let _ = output_of(["docker", "rm", "-f", name.clone()])
+            let code = run_shown(argv, "", env)?
+            if code == 0 { say_line("started $name ($wanted); follow with: h200 docker logs ${engine.name()}") }
+            code
+        },
+        .Logs => run_shown(["docker", "logs", "-f", name], "", env)?,
+        .Down => run_shown(["docker", "rm", "-f", name], "", env)?,
+    }
+}

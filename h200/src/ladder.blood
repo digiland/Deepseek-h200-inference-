@@ -1,0 +1,335 @@
+/// `h200 ladder`: runs serving profiles back to back and compares them.
+namespace h200
+
+/// What `h200 ladder-help` prints.
+pub const LADDER_HELP: str = r#"  h200 ladder                       # LADDER=core (default) or LADDER=extended
+  h200 ladder vllm:baseline 'vllm:max-nospec;NODE_SEQS=2048' sglang:dpa4
+
+An entry is <engine>:<profile>[;KEY=VALUE...]  (';' because values may hold JSON commas). The
+settings apply to that entry only (any `h200 profiles` setting, or H200OPT_* plugin settings) and
+become part of its result label.
+
+For each entry: start the server (Docker, or natively with RUNNER=native), wait for /health, start
+the prefix-affinity router for DP profiles, check that per-request usage and cache hits are
+reported, run the quality gate, run the sweep, stop. Results go to results/<label>/, and
+comparisons against the base entry to results/compare_<base>_vs_<label>.md.
+
+Environment:
+  RUNNER         docker (default) | native
+  MODEL_DIR      host checkpoint dir (docker) / MODEL_PATH (native)
+  SHAREGPT_PATH  host path to ShareGPT_V3_unfiltered_cleaned_split.json (headline scenarios)
+  SCENARIOS      default "sharegpt multiturn decode mm"
+  ROUTER         1 (default): DP profiles are benchmarked through `h200 router`
+  USAGE          1 (default): run `h200 check-usage` per profile
+  QUALITY        1 (default): run `h200 quality-gate` per profile (GSM8K n=QUALITY_N, 400)
+  QUALITY_REF    label whose quality.json later profiles are compared to (default: the first
+                 profile that ran the gate). For the FP8 check use QUALITY_REF=vllm-dep4-mega-spec
+  BASE_LABEL     label the others are compared with (default: the first entry that ran)
+  READY_TIMEOUT  seconds to wait for the server (default 7200)
+  PORT (8000), ROUTER_PORT (8080)"#
+
+/// One rung: what to serve and the settings that differ for it.
+pub struct Entry {
+    engine: Engine,
+    profile: str,
+    settings: Vec<(str, str)>,
+}
+
+pub fn Entry.parse(text: str) -> Entry fails { Stop } {
+    let parts = text.split(";")
+    let spec = parts[0].clone()
+    let .Some(colon) = (try spec.find(":")).ok() else {
+        fail Stop { message: "'$text' is not <engine>:<profile>[;KEY=VALUE...]", code: 2 }
+    }
+    let name = spec[0..colon].clone()
+    let engine: Engine = if name == "vllm" { .Vllm } else if name == "sglang" { .Sglang } else {
+        fail Stop { message: "unknown engine '$name' in '$text'", code: 2 }
+    }
+    let settings: Vec<(str, str)> = []
+    for i in 1..parts.len() {
+        let .Some(eq) = (try parts[i].find("=")).ok() else {
+            fail Stop { message: "'${parts[i]}' in '$text' is not KEY=VALUE", code: 2 }
+        }
+        settings.push((parts[i][0..eq].clone(), parts[i][eq + 1..].clone()))
+    }
+    Entry { engine, profile: spec[colon + 1..].clone(), settings }
+}
+
+/// The result directory name: engine, profile and each setting, with awkward characters as `_`.
+pub fn Entry.label(e: Entry) -> str {
+    let out = "${e.engine.name()}-${e.profile}"
+    for s in e.settings {
+        let text = "${s.0}=${s.1}"
+        out.push("+")
+        for i in 0..std.num.min(text.len(), 40) {
+            let c = text.byte(i)
+            let keep = std.text.is_ascii_digit(c) || std.text.is_ascii_lower(std.text.ascii_lower(c))
+                || c == '=' || c == '_' || c == '.' || c == '-'
+            out.push(if keep { text[i..i + 1] } else { "_" })
+        }
+    }
+    out
+}
+
+priv fn default_entries(extended: bool) -> Vec<str> {
+    if !extended {
+        return [
+            "vllm:baseline", "vllm:baseline-spec", "vllm:tp4-tuned-spec", "vllm:dep4-mega-spec", "vllm:max",
+            "vllm:max-nospec", "vllm:max-nospec;NODE_SEQS=2048",
+        ]
+    }
+    [
+        "vllm:baseline", "vllm:baseline-spec", "vllm:tp4-tuned", "vllm:tp4-tuned-spec",
+        "vllm:dep4", "vllm:dep4;EXTRA_ARGS=--all2all-backend alltoall_batched",
+        "vllm:dep4-mega", "vllm:dep4-mega-spec", "vllm:dep4-mega-spec;EPLB=1",
+        "vllm:dep4-mega-spec;SPEC_SCHEDULE=[[1,64,5],[65,128,3],[129,1024,1]]",
+        "vllm:max", "vllm:max-nospec", "vllm:max-nospec;NODE_SEQS=2048", "vllm:max-nospec;NODE_SEQS=4096",
+        "sglang:baseline", "sglang:dpa4", "sglang:dpa4-nospec",
+    ]
+}
+
+/// Settings for the whole ladder.
+priv struct Plan {
+    root: str,
+    native: bool,
+    port: str,
+    router_port: str,
+    ready_timeout_s: u64,
+}
+
+priv fn start_process(argv: Vec<str>, env: std.sys.EnvMap, log: str) -> std.sys.IoChild needs { std.sys.Process } fails { Stop } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.env = .Some(env_entries(env))
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: log.clone() }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true,
+    }
+    std.sys.spawn_io(cmd, options) catch { e => fail Stop.io("starting ${argv[0]}", e) }
+}
+
+/// Asks a process this ladder started, and everything under it, to stop; kills it after 30 seconds.
+priv fn stop_process(move held: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    if move held is .Some(child) {
+        // The pid reads 0 once the process is gone, and signalling group 0 would stop this ladder.
+        if (try child.try_wait()).ok() is .Some(.None) && child.pid() > 1 {
+            let _ = output_of(["kill", "-TERM", "--", "-${child.pid()}"])
+            let _ = try child.wait_within(30 * SECOND_NS)
+        }
+        child.abort()
+    }
+}
+
+/// Keeps `child` in `held`, which must be empty.
+priv fn hold(mut held: Option<std.sys.IoChild>, move child: std.sys.IoChild) needs { std.sys.Process } {
+    let old = std.mem.replace<Option<std.sys.IoChild>>(mut held, .Some(move child))
+    if move old is .Some(stale) { stale.abort() }
+}
+
+priv fn has_exited(mut held: Option<std.sys.IoChild>) -> bool needs { std.sys.Process } {
+    let taken = std.mem.replace<Option<std.sys.IoChild>>(mut held, .None)
+    match move taken {
+        .Some(child) => {
+            let gone = !((try child.try_wait()).ok() is .Some(.None))
+            hold(mut held, move child)
+            gone
+        },
+        .None => true,
+    }
+}
+
+/// Waits for `/health` and `/v1/models`. Returns `false` when the server exits or time runs out.
+priv fn wait_ready(plan: Plan, engine: Engine, mut server: Option<std.sys.IoChild>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Process, std.sys.Stdio } fails { Stop }
+{
+    let origin = Origin.parse("http://127.0.0.1:${plan.port}")?
+    let started = std.sys.Clock.now()
+    loop {
+        let calls: Vec<Call> = [Call { method: "GET", path: "/health" }, Call { method: "GET", path: "/v1/models" }]
+        let replies = fetch_all(origin, calls, 2, 10 * SECOND_NS)?
+        let waited = (std.sys.Clock.now() - started) / SECOND_NS
+        if replies[0].error is .None && replies[1].error is .None { say_line("ready after ${waited}s"); return true }
+        if waited > plan.ready_timeout_s { say_line("not ready after ${waited}s"); return false }
+        let gone = if plan.native {
+            has_exited(mut server)
+        } else {
+            let running = output_of(["docker", "ps", "--format", "{{.Names}}"]) ?? ""
+            let found = false
+            for line in running.lines() { if line == container_name(engine) { found = true } }
+            !found
+        }
+        if gone { say_line("the server exited"); return false }
+        std.sys.Clock.sleep(std.time.seconds(if plan.native { 5 } else { 15 }))
+    }
+}
+
+/// Runs an `h200` client command: in the client image, or on this machine. Its output also goes to `log`.
+priv fn in_client(plan: Plan, args: Vec<str>, port: str, env: std.sys.EnvMap, log: str) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop }
+{
+    let served = setting_or(env, "SERVED_NAME", DEFAULT_SERVED_NAME)
+    if plan.native {
+        let own = with_setting(with_setting(env.clone(), "PORT", port)?, "MODEL", served)?
+        own = with_setting(move own, "H200_ROOT", plan.root)?
+        if setting(env, "MODEL_PATH") is .Some(path) { own = with_setting(move own, "TOKENIZER", path)? }
+        let argv: Vec<str> = [self_path()?]
+        push_all(mut argv, args)
+        return run_logged(argv, plan.root, own, log)?
+    }
+    let argv: Vec<str> = [
+        "docker", "run", "--rm", "--network", "host", "--entrypoint", "/opt/h200/bin/h200", "-w", "/opt/h200",
+        "-v", "${setting_or(env, "MODEL_DIR", "")}:/model:ro", "-v", "${plan.root}/results:/opt/h200/results",
+        "-v", "${plan.root}/third_party/vllm/benchmarks/multi_turn:/opt/h200/third_party/vllm/benchmarks/multi_turn:ro",
+        "-e", "TOKENIZER=/model", "-e", "MODEL=$served", "-e", "PORT=$port",
+    ]
+    if setting(env, "SHAREGPT_PATH") is .Some(path) {
+        push_all(mut argv, ["-v", "$path:/data/sharegpt.json:ro", "-e", "SHAREGPT_PATH=/data/sharegpt.json"])
+    }
+    for name in ["CONCURRENCIES", "REPEATS", "PROMPTS_MULT", "MAX_PROMPTS", "RANGE_RATIO", "NUM_GPUS"] {
+        if setting(env, name) is .Some(v) { push_all(mut argv, ["-e", "$name=$v"]) }
+    }
+    argv.push(image_name(.Vllm))
+    push_all(mut argv, args)
+    run_logged(argv, "", env, log)?
+}
+
+priv fn self_path() -> str needs { std.sys.Process } fails { Stop } {
+    std.sys.Process.self_path() catch { e => fail Stop.io("finding this program", e) }
+}
+
+/// Starts the router in front of the server and waits until it answers.
+priv fn start_router(plan: Plan, label: str, env: std.sys.EnvMap, mut router: Option<std.sys.IoChild>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Process } fails { Stop }
+{
+    let args: Vec<str> = ["router", "--upstream", "http://127.0.0.1:${plan.port}", "--port", plan.router_port.clone(), "--dp", "4"]
+    if plan.native {
+        let argv: Vec<str> = [self_path()?]
+        push_all(mut argv, args)
+        let child = start_process(argv, env, "${plan.root}/results/router-$label.log")?
+        hold(mut router, move child)
+    } else {
+        // --init: something in the container has to answer `docker stop`.
+        let argv: Vec<str> = ["docker", "run", "-d", "--rm", "--init", "--name", "dsv41-router", "--network", "host",
+            "--ulimit", "nofile=65536:65536", "--entrypoint", "/opt/h200/bin/h200", image_name(.Vllm)]
+        push_all(mut argv, args)
+        if output_of(argv) is .None { fail Stop { message: "cannot start the router container" } }
+    }
+    let origin = Origin.parse("http://127.0.0.1:${plan.router_port}")?
+    for _ in 0..20 {
+        std.sys.Clock.sleep(std.time.millis(500))
+        if fetch(origin, Call { method: "GET", path: "/router/stats" }, 2 * SECOND_NS)?.error is .None { return }
+    }
+    fail Stop { message: "the router did not start on port ${plan.router_port}" }
+}
+
+/// Measures the server for `label`, which is up on `plan.port`.
+priv fn measure(plan: Plan, entry: Entry, label: str, scenarios: Vec<str>, env: std.sys.EnvMap, mut quality_ref: Option<str>, mut router: Option<std.sys.IoChild>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop }
+{
+    let results = "${plan.root}/results"
+    let port = plan.port.clone()
+    if setting_or(env, "ROUTER", "1") == "1" && is_data_parallel(entry.engine, entry.profile) {
+        start_router(plan, label, env, mut router)?
+        port = plan.router_port.clone()
+    }
+    make_dir("$results/$label")?
+    if setting_or(env, "USAGE", "1") == "1" {
+        let code = in_client(plan, ["check-usage", "--save", "results/$label/usage.json"], port, env, "$results/usage-$label.txt")?
+        if code != 0 { say_line("!!! $label: usage check FAILED (see results/usage-$label.txt)") }
+    }
+    if setting_or(env, "QUALITY", "1") == "1" {
+        let args: Vec<str> = ["quality-gate", "--gsm8k-n", setting_or(env, "QUALITY_N", "400"), "--save", "results/$label/quality.json"]
+        if quality_ref is .Some(r) {
+            if r != label && (std.sys.Fs.exists("$results/$r/quality.json") ?? false) { push_all(mut args, ["--ref", "results/$r/quality.json"]) }
+        }
+        let code = in_client(plan, args, port, env, "$results/quality-$label.txt")?
+        if code != 0 { say_line("!!! $label: quality gate FAILED (see results/quality-$label.txt)") }
+        if quality_ref is .None && (std.sys.Fs.exists("$results/$label/quality.json") ?? false) { quality_ref = .Some(label.clone()) }
+    }
+    let args: Vec<str> = ["sweep", label.clone()]
+    push_all(mut args, scenarios)
+    let code = in_client(plan, args, port, env, "$results/sweep-$label.txt")?
+    if code != 0 { say_line("!!! $label: sweep FAILED (see results/sweep-$label.txt)") }
+}
+
+pub fn ladder(given: Vec<str>, move env: std.sys.EnvMap) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop }
+{
+    let texts = if given.len() > 0 { given.clone() } else {
+        default_entries(setting_or(env, "LADDER", "core") == "extended" || setting_or(env, "LADDER_SET", "core") == "extended")
+    }
+    let entries: Vec<Entry> = []
+    for t in texts { entries.push(Entry.parse(t)?) }
+    let runner = setting_or(env, "RUNNER", "docker")
+    if runner != "docker" && runner != "native" { fail Stop { message: "RUNNER must be docker or native, got '$runner'", code: 2 } }
+    let plan = Plan {
+        root: find_root(env)?, native: runner == "native", port: setting_or(env, "PORT", "8000"),
+        router_port: setting_or(env, "ROUTER_PORT", "8080"), ready_timeout_s: number_or(env, "READY_TIMEOUT", 7200)?,
+    }
+    let scenarios = std.text.split_whitespace(setting_or(env, "SCENARIOS", DEFAULT_SCENARIOS))
+    if setting(env, "SHAREGPT_PATH") is .None {
+        say_line("note: SHAREGPT_PATH unset -> dropping sharegpt/multiturn (headline numbers need them)")
+        scenarios = [s.clone() for s in scenarios if s != "sharegpt" && s != "multiturn"]
+        if scenarios.len() == 0 { fail Stop { message: "no scenarios left to run", code: 2 } }
+    }
+    let results = "${plan.root}/results"
+    make_dir(results)?
+    if !plan.native {
+        if setting(env, "MODEL_DIR") is .None { fail Stop { message: "set MODEL_DIR", code: 2 } }
+        if !has_image(.Vllm) && docker(.Build, .Vllm, .None, env)? != 0 { fail Stop { message: "building the vLLM image failed" } }
+    }
+
+    let cooldown_s = number_or(env, "COOLDOWN", 10)?.to_i64()
+    let done: Vec<str> = []
+    let failures: u64 = 0
+    let quality_ref = setting(env, "QUALITY_REF")
+    for entry in entries {
+        let label = entry.label()
+        say_line("################ $label ################")
+        let own = env.clone()
+        let forwarded = setting_or(env, "PASS_ENV", "")
+        for s in entry.settings { own = with_setting(move own, s.0, s.1)?; forwarded.push(" ${s.0}") }
+        own = with_setting(move own, "PASS_ENV", forwarded)?
+        own = with_setting(move own, "PORT", plan.port)?
+
+        let server: Option<std.sys.IoChild> = .None
+        let router: Option<std.sys.IoChild> = .None
+        let outcome = try {
+            if plan.native {
+                let child = start_process([self_path()?, "launch", entry.engine.name(), entry.profile.clone()], own, "$results/server-$label.log")?
+                hold(mut server, move child)
+            } else {
+                if entry.engine == .Sglang && !has_image(.Sglang) { let _ = docker(.Build, .Sglang, .None, own)? }
+                if docker(.Up, entry.engine, .Some(entry.profile.clone()), own)? != 0 { fail Stop { message: "docker could not start the server" } }
+            }
+            if !wait_ready(plan, entry.engine, mut server)? { fail Stop { message: "failed to start; see results/server-$label.log" } }
+            measure(plan, entry, label, scenarios, own, mut quality_ref, mut router)?
+        }
+        match outcome {
+            .Ok(_) => { done.push(label.clone()) },
+            .Err(e) => { say_line("!!! $label: ${e.message}"); failures += 1 },
+        }
+
+        stop_process(move router)
+        stop_process(move server)
+        if !plan.native {
+            let _ = output_of(["docker", "rm", "-f", "dsv41-router"])
+            let logs = std.sys.argv_command(["docker", "logs", container_name(entry.engine)])
+            logs.stdout = .File { path: "$results/server-$label.log" }
+            logs.stderr = .MergeStdout
+            let _ = try std.sys.Process.run_status(logs)
+            let _ = output_of(["docker", "rm", "-f", container_name(entry.engine)])
+        }
+        // Give the driver time to return the memory.
+        std.sys.Clock.sleep(std.time.seconds(cooldown_s))
+    }
+
+    if done.len() > 0 {
+        let base = setting_or(env, "BASE_LABEL", done[0])
+        for label in done {
+            if label == base { continue }
+            let text = summarize("$results/$base", .Some("$results/$label"), number_or(env, "NUM_GPUS", 4)?)?
+            write_text("$results/compare_${base}_vs_$label.md", text)?
+        }
+    }
+    say_line("done. per-run: results/<label>/summary.md, usage: results/usage-*.txt, quality: results/quality-*.txt, comparisons: results/compare_*.md")
+    if failures > 0 { 1 } else { 0 }
+}

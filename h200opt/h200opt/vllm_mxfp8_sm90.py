@@ -14,7 +14,7 @@ on Hopper.
 Not lossless. Weight re-blocking is exact except for values pushed into FP8
 subnormals, but activations also become FP8 (1x128 groups, power-of-two scales)
 where stock SM90 keeps them in BF16. Expect ~2-3% relative error per GEMM, and
-gate the `max` profile on bench/quality_gate.py before quoting its numbers.
+gate the `max` profile on `h200 quality-gate` before quoting its numbers.
 
 Selected only when the user asks for it:
     --kernel-config '{"linear_backend_per_quant":{"mxfp8":"deep_gemm"}}'

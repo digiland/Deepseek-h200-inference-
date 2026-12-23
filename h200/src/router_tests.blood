@@ -1,0 +1,159 @@
+namespace h200
+
+/// Answers each request on its own connection with its rank, target and body size, plus the usage
+/// a real server sends. A `"stream":true` request is answered in chunks.
+priv fn serve_stub(listener: std.os.Fd, stop: Shared<Atomic<bool>>) needs { std.sys.Net, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    while !is_set(stop) {
+        let accepted = try std.sys.Net.accept_nonblocking(listener)
+        match move accepted {
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(1)),
+            .Ok(fd) => { answer_stub(fd); std.sys.Net.close_quiet(move fd) },
+        }
+    }
+}
+
+priv fn answer_stub(fd: std.os.Fd) needs { std.sys.Net } {
+    let _ = try std.sys.Net.set_nonblocking(fd, false)
+    let rx = std.bytes.Bytes.new()
+    let need: u64 = 0
+    let head_end: u64 = 0
+    while need == 0 || rx.len() < need {
+        let n = std.sys.Net.recv_upto(fd, mut rx, READ_BYTES) ?? 0
+        if n == 0 { return }
+        if need == 0 {
+            if head_length(rx.view_of()) is .Some(end) {
+                let head = http.parse_head(rx.view_of(), end, http.ConnLimits { max_head: 65_536, max_headers: 256, max_body: 268_435_456 }) catch { _ => return }
+                head_end = end
+                need = end + head.content_length
+            }
+        }
+    }
+    let text = std.text.from_utf8_lossy(rx.view_of()[0..head_end])
+    let rank = "none"
+    for line in text.lines() { if line.starts_with("X-data-parallel-rank: ") { rank = line[22..].clone() } }
+    let target = text.split(" ")[1].clone()
+    let body = std.text.from_utf8_lossy(rx.view_of()[head_end..need])
+    let usage = r#""usage":{"prompt_tokens":100,"completion_tokens":7,"total_tokens":107,"prompt_tokens_details":{"cached_tokens":96}}"#
+    let reply = if body.contains(r#""stream":true"#) {
+        let event = "data: {\"choices\":[],$usage}\n\n"
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\ndata: \r\n4\r\n{}\n\n\r\n${std.text.fmt_hex_u64(event.len(), 1)}\r\n$event\r\n0\r\n\r\n"
+    } else {
+        let answer = "{\"rank\":\"$rank\",\"target\":\"$target\",\"size\":${body.len()},$usage}"
+        "HTTP/1.1 200 OK\r\nContent-Length: ${answer.len()}\r\n\r\n$answer"
+    }
+    let _ = try std.sys.Net.send(fd, reply)
+}
+
+priv fn free_listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0) catch { _ => fail std.sys.io(std.sys.IoKind.Invalid, "address") }, std.sys.ListenOptions { backlog: 64 })?
+}
+
+priv fn post(path: str, body: str) -> Call { Call { method: "POST", path: path.clone(), body: body.clone() } }
+
+priv fn rank_of(r: Reply) -> str {
+    let v = std.json.Value.parse(r.body) ?? return "bad reply: ${r.body}"
+    if v.get_view("rank") is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+/// Checks the router at `origin`, which forwards to the stub.
+priv fn check_router(origin: Origin) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    let chat = "/v1/chat/completions"
+    let system = "You are helpful. ".repeat(400)
+    let calls: Vec<Call> = [
+        post(chat, "{\"messages\":[{\"role\":\"system\",\"content\":\"$system\"},{\"role\":\"user\",\"content\":\"one\"}]}"),
+        post(chat, "{\"messages\":[{\"role\":\"system\",\"content\":\"$system\"},{\"role\":\"user\",\"content\":\"one\"},{\"role\":\"assistant\",\"content\":\"ok\"},{\"role\":\"user\",\"content\":\"more\"}]}"),
+        post(chat, r#"{"messages":[{"role":"user","content":"\ud800 lone"}]}"#),
+        post("/v1/completions", "[1,2]"),
+        post("/v1/completions", "not json"),
+        post("/v1/embeddings?x=1", "{}"),
+        Call { method: "GET", path: "/v1/models" },
+    ]
+    let replies = fetch_all(origin, calls, 4, 10 * SECOND_NS)?
+    for r in replies { assert(r.error is .None) }
+    // A later turn goes where the conversation's first turn went.
+    assert(rank_of(replies[0]) == rank_of(replies[1]))
+    // Every generation request gets a rank, whatever its body; nothing else does.
+    for i in 0..5 { assert(rank_of(replies[i]) != "none") }
+    assert(rank_of(replies[5]) == "none" && rank_of(replies[6]) == "none")
+    assert(replies[3].body.contains(r#""size":5"#) && replies[5].body.contains(r#""target":"/v1/embeddings?x=1""#))
+
+    // Different first questions behind one long system prompt spread over the ranks.
+    let many: Vec<Call> = []
+    for i in 0..32 { many.push(post(chat, "{\"messages\":[{\"role\":\"system\",\"content\":\"$system\"},{\"role\":\"user\",\"content\":\"question $i\"}]}")) }
+    let ranks: Vec<str> = []
+    for r in fetch_all(origin, many, 8, 10 * SECOND_NS)? { let k = rank_of(r); if !ranks.contains(k) { ranks.push(k) } }
+    assert(ranks.len() == 4)
+
+    // Cached-token counts survive the router, plain and streamed.
+    let plain = fetch(origin, post(chat, r#"{"messages":[]}"#), 10 * SECOND_NS)?
+    let streamed = fetch(origin, post(chat, r#"{"messages":[],"stream":true}"#), 10 * SECOND_NS)?
+    assert((usage_in(plain.body, false) ?? Usage {}).cached_tokens == .Some(96))
+    assert((usage_in(streamed.body, true) ?? Usage {}).cached_tokens == .Some(96))
+
+    let stats = fetch(origin, Call { method: "GET", path: "/router/stats" }, 10 * SECOND_NS)?
+    assert(stats.body.contains(r#""inflight":[0,0,0,0]"#))
+}
+
+priv fn check_dead_upstream(origin: Origin) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    assert(fetch(origin, post("/v1/completions", "{}"), 5 * SECOND_NS)?.status == 502)
+}
+
+/// Runs a router in front of the stub at `upstream_port`, or of nothing when it is not `alive`, and
+/// returns whether it behaves.
+priv fn with_router(upstream_port: u16, alive: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { std.sys.IoError, Stop }
+{
+    let front = free_listener()?
+    defer std.sys.Net.close_quiet(move front)
+    let origin = Origin.parse("http://127.0.0.1:${std.sys.Net.local_port(front)?}")?
+    let config = RouterConfig {
+        upstream: Origin.parse("http://127.0.0.1:$upstream_port")?, ranks: 4, slack: 100.0, prefix_chars: 2048,
+    }
+    let stop = Shared.new_atomic<bool>(false)
+    defer Shared.release_atomic(move stop)
+    let passed = false
+    scope {
+        let server = fork {
+            let own = stop.share()
+            defer Shared.release_atomic(move own)
+            let _ = try serve_router(front, config, own)
+        }
+        passed = (try { if alive { check_router(origin)? } else { check_dead_upstream(origin)? } }) is .Ok(_)
+        Shared.with<Atomic<bool>, ()>(stop, { at => at.store(true, .Release) })
+        let _ = server.join()
+    }
+    passed
+}
+
+priv fn routed_through_stub() -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { std.sys.IoError, Stop }
+{
+    let stub = free_listener()?
+    defer std.sys.Net.close_quiet(move stub)
+    let port = std.sys.Net.local_port(stub)?
+    let stop = Shared.new_atomic<bool>(false)
+    defer Shared.release_atomic(move stop)
+    let passed = false
+    scope {
+        let server = fork {
+            let own = stop.share()
+            defer Shared.release_atomic(move own)
+            serve_stub(stub, own)
+        }
+        passed = with_router(port, true) ?? false
+        Shared.with<Atomic<bool>, ()>(stop, { at => at.store(true, .Release) })
+        let _ = server.join()
+    }
+    passed
+}
+
+test "the router pins conversations, forwards everything else unchanged and keeps usage intact" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert(routed_through_stub() ?? false) }
+}
+
+test "an unreachable upstream is a 502, not a hang" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert(with_router(1, false) ?? false)
+    }
+}

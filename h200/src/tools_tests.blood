@@ -1,0 +1,70 @@
+namespace h200
+
+priv fn env_of(entries: Vec<(str, str)>) -> std.sys.EnvMap fails { Stop } {
+    let env = std.sys.EnvMap.empty()
+    for e in entries { env = with_setting(move env, e.0, e.1)? }
+    env
+}
+
+priv fn check_launch_flags() fails { Stop } {
+    let on = env_of([])?
+    let off = env_of([("REQUEST_DETAILS", "0"), ("FORCE_USAGE", "1")])?
+    let v = vllm_command("max", on)?
+    assert(v.contains("--enable-prompt-tokens-details") && v.contains("--enable-per-request-metrics"))
+    assert(!v.contains("--enable-force-include-usage"))
+    let w = vllm_command("max", off)?
+    assert(!w.contains("--enable-prompt-tokens-details") && w.contains("--enable-force-include-usage"))
+    assert(sglang_command("dpa4", on)?.contains("--enable-cache-report"))
+    assert(!sglang_command("dpa4", off)?.contains("--enable-cache-report"))
+}
+
+test "launchers ask for cache counts unless told not to" { assert((try check_launch_flags()) is .Ok(_)) }
+
+priv fn check_container_settings() fails { Stop } {
+    let env = env_of([("MODEL_DIR", "/data/m"), ("NODE_SEQS", "2048"), ("PASS_ENV", "H200OPT_X"), ("H200OPT_X", "a b")])?
+    let argv = up_command(.Vllm, "max", "/r", env)?
+    assert(argv.contains("NODE_SEQS=2048") && argv.contains("H200OPT_X=a b") && argv.contains("/data/m:/model:ro"))
+    assert(argv[argv.len() - 1] == "max")
+}
+
+test "a container gets the launcher settings and the names in PASS_ENV" { assert((try check_container_settings()) is .Ok(_)) }
+
+priv fn check_entries() fails { Stop } {
+    let e = Entry.parse("vllm:dep4-mega-spec;SPEC_SCHEDULE=[[1,64,5],[65,128,3],[129,1024,1]]")?
+    assert(e.settings[0].1 == "[[1,64,5],[65,128,3],[129,1024,1]]")
+    assert(e.label() == "vllm-dep4-mega-spec+SPEC_SCHEDULE=__1_64_5___65_128_3___129_")
+    assert((try Entry.parse("max")) is .Err(_) && (try Entry.parse("tgi:max")) is .Err(_))
+}
+
+test "ladder entries parse and label like the script they replaced" { assert((try check_entries()) is .Ok(_)) }
+
+test "shell words keep their quotes' contents" {
+    assert((shell_split(r#"--a '{"b": 1}' "c d" e\ f"#) ?? []) == ["--a", r#"{"b": 1}"#, "c d", "e f"])
+    assert((try shell_split("'open")) is .Err(_))
+}
+
+test "usage is read from plain and streamed responses" {
+    let u = usage_in(r#"{"usage":{"prompt_tokens":9,"completion_tokens":2,"total_tokens":11,"prompt_tokens_details":{"cached_tokens":8},"completion_tokens_details":{"reasoning_tokens":1}}}"#, false) ?? Usage {}
+    assert(u.prompt_tokens == .Some(9) && u.cached_tokens == .Some(8) && u.reasoning_tokens == .Some(1))
+    let bare = usage_in(r#"{"usage":{"prompt_tokens":9,"completion_tokens":null}}"#, false) ?? Usage { cached_tokens: .Some(1) }
+    assert(bare.cached_tokens is .None && bare.completion_tokens is .None)
+    let s = usage_in("data: {\"choices\":[]}\n\ndata: {\"usage\":{\"prompt_tokens\":4}}\n\ndata: [DONE]\n\n", true) ?? Usage {}
+    assert(s.prompt_tokens == .Some(4))
+    assert(usage_in("data: [DONE]\n\n", true) is .None)
+}
+
+test "the last number in an answer" {
+    assert(last_number("so 12, then The answer is 1,234.50.") == .Some(1234.5))
+    assert(last_number("It is -7.") == .Some(-7.0))
+    assert(last_number("none") is .None && last_number("-") is .None)
+}
+
+test "numbers group and round like the Python tables" {
+    assert(grouped(1234567.25, 1) == "1,234,567.2" && grouped(-1234.5, 0) == "-1,234" && grouped(999.0, 1) == "999.0")
+}
+
+test "FP8 codes and skipped tensor names" {
+    assert(e4m3(0x7e) == 448.0 && e4m3(0x01) == 1.0 / 512.0 && e4m3(0x08) == 1.0 / 64.0 && e4m3(0xb8) == -1.0)
+    assert(is_skipped("layers.0.mlp.experts.3.up.weight") && is_skipped("model.embed.weight"))
+    assert(!is_skipped("model.embedder.x.weight") && !is_skipped("layers.0.attn.q.weight"))
+}

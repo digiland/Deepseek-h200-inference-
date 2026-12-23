@@ -2,8 +2,9 @@
 # The DeepSeek-V4.1 dev image tracks the branch with --engram-config / DSpark.
 ARG SGLANG_IMAGE=lmsysorg/sglang:dev-dsv41
 FROM ${SGLANG_IMAGE}
-COPY serve /opt/h200/serve
-COPY bench /opt/h200/bench
+# The launcher, router and benchmark tools: one static binary, built on the host (README, step 2).
+COPY bin/h200 /opt/h200/bin/h200
+ENV H200_ROOT=/opt/h200
 WORKDIR /opt/h200
-ENTRYPOINT ["/opt/h200/serve/sglang/launch.sh"]
+ENTRYPOINT ["/opt/h200/bin/h200", "launch", "sglang"]
 CMD ["dpa4"]

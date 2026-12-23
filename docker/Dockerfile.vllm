@@ -23,9 +23,9 @@ assert any(p.name=='h200opt' for p in e(group='vllm.general_plugins')), 'plugin 
 RUN (command -v uv >/dev/null && uv pip install --system pandas xlsxwriter pytest) \
  || python3 -m pip install pandas xlsxwriter pytest
 
-COPY serve /opt/h200/serve
-COPY bench /opt/h200/bench
-COPY tools /opt/h200/tools
+# The launcher, router and benchmark tools: one static binary, built on the host (README, step 2).
+COPY bin/h200 /opt/h200/bin/h200
+ENV H200_ROOT=/opt/h200
 WORKDIR /opt/h200
-ENTRYPOINT ["/opt/h200/serve/vllm/launch.sh"]
+ENTRYPOINT ["/opt/h200/bin/h200", "launch", "vllm"]
 CMD ["max"]
